@@ -40,7 +40,8 @@ from ignition import runtime_patches
 from .compilation import (DEFAULT_CACHE_ROOT, _INVOCATIONS, _OPTIONS, _Invocation, _artifact_kernel_table,
                           _byte_storage, _compile_options, _storage_region, _lower_storage, _compiler_recursion)
 from .device_binding import (_filter_static_autotuners, _needs_relocate_or_freeze,
-                             bind_device, relocate_inductor, restore_device, restore_prepared_device)
+                             bind_device, canonical_device_name, relocate_inductor, restore_device,
+                             restore_prepared_device)
 from .host_memory import release_unused
 
 _GUARD_LOCK = RLock()
@@ -1557,7 +1558,8 @@ class ForwardCache:
         properties = torch.cuda.get_device_properties(device)
         options = {name: value for name, value in self.options.items() if name != 'compile_threads'}
         key_tail = (options, _b12x_forward_env(), torch_key(), runtime_patches.identity(),
-                    properties.name, properties.major, properties.minor, properties.multi_processor_count)
+                    canonical_device_name(properties.name), properties.major, properties.minor,
+                    properties.multi_processor_count)
         key = hashlib.sha256(pickle.dumps((namespace, *key_tail)))
         from .source_identity import current_source_roots, forward_source_identity
 

@@ -10,7 +10,7 @@ import re
 import symtable
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import replace
+from dataclasses import is_dataclass, replace
 
 import torch
 
@@ -41,6 +41,16 @@ _SKIP_EXPR = re.compile(
 )
 
 
+def canonical_device_name(name):
+    """Normalize power-variant CUDA product suffixes for forward-cache sharing.
+
+    Standard and Max-Q variants of the same GPU architecture share identical SM
+    capabilities and SM counts (which remain separate cache-key components) and
+    can reuse compiled forwards without duplicating compilation.
+    """
+    return name.replace(" Max-Q ", " ") if isinstance(name, str) else name
+
+
 @contextmanager
 def bind_device(device, *, freeze_tuning=False):
     if type(freeze_tuning) is not bool:
@@ -64,8 +74,20 @@ def restore_prepared_device(kind, state):
     target = _DEVICE.get()
     if target is not None:
         state["ordinal"] = target.index
-        if isinstance(state.get("uuid"), str):
-            state["uuid"] = str(torch.cuda.get_device_properties(target).uuid).strip()
+        identity = state.get("identity")
+        needs_uuid = isinstance(state.get("uuid"), str)
+        needs_product_name = (
+            identity is not None
+            and is_dataclass(identity)
+            and not isinstance(identity, type)
+            and hasattr(identity, "product_name")
+        )
+        if needs_uuid or needs_product_name:
+            props = torch.cuda.get_device_properties(target)
+            if needs_uuid:
+                state["uuid"] = str(props.uuid).strip()
+            if needs_product_name:
+                state["identity"] = replace(identity, product_name=str(props.name))
     value.__dict__.update(state)
     return value
 

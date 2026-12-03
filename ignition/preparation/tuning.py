@@ -195,8 +195,7 @@ class RecordedPreparationSession(PreparationSession):
         Jobs keep dependency groups whole. With a coordinator, every job ends after the same
         collective declarations on every rank, so ranks enter matching jobs together.
         """
-        if not self._integrated:
-            return (requests,)
+        # Bound tuning job batches on discrete 8-GPU hosts too so compiler workers cannot exhaust host RAM.
         names = {request.name: index for index, request in enumerate(requests)}
         parent = list(range(len(requests)))
 
