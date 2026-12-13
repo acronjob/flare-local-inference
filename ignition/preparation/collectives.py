@@ -140,18 +140,32 @@ def warmup_wait(runtime, coordinator):
 
     The wait is a RoCEnante launch argument, so the widened value applies to warmup launches
     and the value restored on exit is what capture bakes into serving graphs. Runtimes without
-    a poll limit, such as PCIe reductions, are left unchanged.
+    a poll limit, such as PCIe reductions, are left unchanged. Accepts either a single runtime
+    or a sequence of runtimes.
     """
-    limit = None if runtime is None or coordinator is None or not coordinator.spans_hosts else getattr(
-        runtime, "spin_limit", None)
-    if limit is None:
+    if runtime is None or coordinator is None or not coordinator.spans_hosts:
         yield
         return
-    runtime.spin_limit = max(limit, WARMUP_SPIN_LIMIT)
+    runtimes = runtime if isinstance(runtime, (tuple, list)) else (runtime,)
+    saved = []
+    seen = set()
+    for item in runtimes:
+        if item is None or id(item) in seen:
+            continue
+        seen.add(id(item))
+        limit = getattr(item, "spin_limit", None)
+        if limit is not None:
+            saved.append((item, limit))
+    if not saved:
+        yield
+        return
+    for item, limit in saved:
+        item.spin_limit = max(limit, WARMUP_SPIN_LIMIT)
     try:
         yield
     finally:
-        runtime.spin_limit = limit
+        for item, limit in reversed(saved):
+            item.spin_limit = limit
 
 
 def _blocked_operation(state, default_ranks):

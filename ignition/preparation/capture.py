@@ -539,6 +539,23 @@ def _capture_order(names, compiled, coordinator):
     return allocation_order(names, sizes, coordinator)
 
 
+@contextmanager
+def _capture_collectives(collective, *, stream):
+    """Enter one collective runtime or a sequence of distinct collective runtimes for graph capture."""
+    if collective is None:
+        yield
+        return
+    items = collective if isinstance(collective, (tuple, list)) else (collective,)
+    seen = set()
+    with ExitStack() as stack:
+        for item in items:
+            if item is None or id(item) in seen:
+                continue
+            seen.add(id(item))
+            stack.enter_context(item.capture(stream=stream))
+        yield
+
+
 @_defer_full_collection()
 def capture_forwards(functions, signatures, *, session, device, stream, pool,
                      collective=None, coordinator=None, compile_decoder=True, materialize=None,
@@ -787,7 +804,7 @@ def capture_forwards(functions, signatures, *, session, device, stream, pool,
                 stream.wait_stream(torch.cuda.current_stream(device))
                 exporting = retain_graphs and warmup_storage is not None
                 graph = torch.cuda.CUDAGraph(keep_graph=True) if exporting else capture_graph(retain_graphs=retain_graphs)
-                communication = nullcontext() if collective is None else collective.capture(stream=stream)
+                communication = _capture_collectives(collective, stream=stream)
                 def memory_detail():
                     free, total = torch.cuda.mem_get_info(device)
                     allocated = torch.cuda.memory_allocated(device)
