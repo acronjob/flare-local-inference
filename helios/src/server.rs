@@ -1364,6 +1364,11 @@ impl Server {
             .max(64)
             .saturating_mul(4)
             .min(4096);
+        let effective_max_body_bytes = if capabilities.image_editing || capabilities.serves_video() {
+            config.max_body_bytes.max(128 * 1024 * 1024)
+        } else {
+            config.max_body_bytes
+        };
         let state = Arc::new(HttpState {
             first_response: Arc::new(latency::FirstResponseSamples::default()),
             log_to_stderr: config.log_to_stderr,
@@ -1376,7 +1381,7 @@ impl Server {
             websockets: Arc::new(websocket::WebSocketLimits::for_http_connections(
                 max_connections,
             )),
-            max_body_bytes: config.max_body_bytes,
+            max_body_bytes: effective_max_body_bytes,
             frontend_capacity: config.frontend_workers,
             ingress_capacity,
             run,
@@ -1467,7 +1472,7 @@ impl Server {
                             }
                         }
                     }
-                    let router = router(state, &config.served_names, config.max_body_bytes);
+                    let router = router(state, &config.served_names, effective_max_body_bytes);
                     let listener = match tokio::net::TcpListener::bind(config.bind).await {
                         Ok(listener) => listener,
                         Err(error) => {

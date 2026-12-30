@@ -61,7 +61,7 @@ const ENCRYPTED_FRAME_OVERHEAD: usize = 1 + crate::execution::RankCipher::TAG_LE
 const INITIAL_RX_CAPACITY: usize = 64 * 1024;
 const MAX_RETAINED_RX_CAPACITY: usize = 256 * 1024;
 const READ_CHUNK_SIZE: usize = 64 * 1024;
-pub(super) const TIMEOUT: Duration = Duration::from_secs(120);
+pub(super) const TIMEOUT: Duration = Duration::from_secs(600);
 pub(super) const SLEEP_TIMEOUT_PAD: Duration = Duration::from_secs(300);
 pub(super) const WAKE_TIMEOUT: Duration = Duration::from_secs(600);
 

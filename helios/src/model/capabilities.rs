@@ -74,6 +74,28 @@ pub struct VideoOutputVariant {
     pub audio: Option<AudioOutputSpec>,
 }
 
+/// Decode an `OutputBinding.rate_hz` value for `VIDEO_NV12_U8` into its logical frame rate.
+///
+/// Values `<= 1000` represent direct integer Hz (e.g. `25` -> `25.0`).
+/// Values `> 1000` represent fractional millihertz (e.g. `12_500` -> `12.5`) whose NV12 stream
+/// is frame-doubled to `video_encode_fps(rate_hz)` (`25` Hz) for exact integer MP4/NVENC A/V sync.
+pub fn video_logical_fps(rate_hz: u32) -> f64 {
+    if rate_hz > 1000 {
+        f64::from(rate_hz) / 1000.0
+    } else {
+        f64::from(rate_hz)
+    }
+}
+
+/// Decode an `OutputBinding.rate_hz` value for `VIDEO_NV12_U8` into the integer NVENC/MP4 frame rate.
+pub fn video_encode_fps(rate_hz: u32) -> u32 {
+    if rate_hz > 1000 {
+        ((u64::from(rate_hz) * 2 + 500) / 1000) as u32
+    } else {
+        rate_hz
+    }
+}
+
 /// Standalone audio output variant derived from a graph's `AUDIO_PCM_F32` output.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AudioOutputVariant {
@@ -391,10 +413,11 @@ impl CoreCapabilities {
                     // Loose duration bound (0.25x video duration minimum, 4x plus 0.5 s upper slack
                     // for latent-hop padding) catches mismatched sample rates or frame counts early
                     // at load time.
+                    let encode_fps = video_encode_fps(video.fps);
                     let video_samples_num = u128::from(video.frames) * u128::from(audio.sample_rate);
                     let audio_samples_scaled =
-                        (audio.samples_per_channel as u128) * u128::from(video.fps);
-                    let half_sec_scaled = u128::from(audio.sample_rate) * u128::from(video.fps) / 2;
+                        (audio.samples_per_channel as u128) * u128::from(encode_fps);
+                    let half_sec_scaled = u128::from(audio.sample_rate) * u128::from(encode_fps) / 2;
                     let min_scaled = (video_samples_num / 4).max(1);
                     let max_scaled = video_samples_num
                         .saturating_mul(4)
@@ -465,7 +488,7 @@ impl CoreCapabilities {
         }
 
         let has_video_input = has_image_input
-            && has_text_output
+            && (has_text_output || has_video_output)
             && contract
                 .frontend
                 .image_tokens

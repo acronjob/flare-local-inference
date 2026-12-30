@@ -1471,17 +1471,96 @@ impl ExecutionManifest {
                 ));
             }
         }
-        let mut spans: Vec<_> = self
-            .buffers
-            .iter()
-            .map(|buffer| (buffer.address, buffer.address + buffer.nbytes))
+        // Buffers bound exclusively as DiffusionDecode outputs may share a backing output slab across
+        // distinct DiffusionDecode graphs because DiffusionDecode graphs are serialized before and
+        // after execution and readback. Every non-decode buffer must remain strictly disjoint from all
+        // other buffers, and bindings within any single DiffusionDecode graph must remain disjoint.
+        let mut non_decode_output_refs: HashSet<&str> = HashSet::from([
+            "frame_index",
+            "submission_sequence",
+            "completion_records",
+            "completion_logprobs",
+            "prompt_logprobs",
+            "completion_speculative_survival",
+            "proposal_confidence",
+            "readiness_timestamps",
+            "state_pool",
+            "memory_capacity",
+        ]);
+        let mut decode_output_refs: HashSet<&str> = HashSet::new();
+        for graph in &self.graphs {
+            for binding in &graph.input_bindings {
+                non_decode_output_refs.insert(binding.buffer_name.as_str());
+            }
+            for tb in &graph.tuned_bindings {
+                non_decode_output_refs.insert(tb.buffer.as_str());
+            }
+            if graph.kind == GraphKind::DiffusionDecode {
+                for binding in &graph.output_bindings {
+                    decode_output_refs.insert(binding.buffer_name.as_str());
+                }
+            } else {
+                for binding in &graph.output_bindings {
+                    non_decode_output_refs.insert(binding.buffer_name.as_str());
+                }
+            }
+        }
+        for tg in &self.tuning_graphs {
+            non_decode_output_refs.insert(tg.status_buffer.as_str());
+            for name in &tg.outputs {
+                non_decode_output_refs.insert(name.as_str());
+            }
+        }
+        let exclusive_decode_outputs: HashSet<&str> = decode_output_refs
+            .into_iter()
+            .filter(|name| !non_decode_output_refs.contains(name))
             .collect();
-        spans.sort_unstable();
-        if spans.windows(2).any(|pair| pair[0].1 > pair[1].0) {
+
+        let mut non_decode_spans: Vec<(usize, usize)> = Vec::new();
+        let mut decode_spans: Vec<(usize, usize)> = Vec::new();
+        for buffer in &self.buffers {
+            let span = (buffer.address, buffer.address + buffer.nbytes);
+            if exclusive_decode_outputs.contains(buffer.name.as_str()) {
+                decode_spans.push(span);
+            } else {
+                non_decode_spans.push(span);
+            }
+        }
+        non_decode_spans.sort_unstable();
+        if non_decode_spans.windows(2).any(|pair| pair[0].1 > pair[1].0) {
             return Err(Error::execution(
                 ExecutionError::Manifest,
                 "registered device buffer spans overlap",
             ));
+        }
+        for &(d_start, d_end) in &decode_spans {
+            if non_decode_spans
+                .iter()
+                .any(|&(n_start, n_end)| n_start < d_end && d_start < n_end)
+            {
+                return Err(Error::execution(
+                    ExecutionError::Manifest,
+                    "registered device buffer spans overlap",
+                ));
+            }
+        }
+        for graph in &self.graphs {
+            if graph.kind != GraphKind::DiffusionDecode || graph.output_bindings.len() < 2 {
+                continue;
+            }
+            let mut graph_spans: Vec<(usize, usize)> = Vec::with_capacity(graph.output_bindings.len());
+            for binding in &graph.output_bindings {
+                if let Some(buf) = self.buffers.iter().find(|b| b.name == binding.buffer_name) {
+                    graph_spans.push((buf.address, buf.address + buf.nbytes));
+                }
+            }
+            graph_spans.sort_unstable();
+            if graph_spans.windows(2).any(|pair| pair[0].1 > pair[1].0) {
+                return Err(Error::execution(
+                    ExecutionError::Manifest,
+                    "registered device buffer spans overlap",
+                ));
+            }
         }
         for (name, dtype, shape) in [
             ("frame_index", Dtype::Int32, vec![1]),

@@ -60,6 +60,7 @@ const UNSUPPORTED_STANDARD_VIDEO_FIELDS: [&str; 7] = [
 const SIZE_ASPECT_WEIGHT: f64 = 1.0;
 const SIZE_SCALE_WEIGHT: f64 = 0.25;
 const DURATION_WEIGHT: f64 = 1.0;
+const FPS_WEIGHT: f64 = 5.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -652,11 +653,39 @@ fn parse_optional_seconds(value: Option<&Value>) -> Result<Option<f64>> {
     Ok(Some(secs))
 }
 
-/// Snap optional `(width, height)` and `seconds` to the nearest prepared `VideoOutputVariant`.
+fn parse_optional_fps(value: Option<&Value>) -> Result<Option<f64>> {
+    let Some(v) = value else {
+        return Ok(None);
+    };
+    if v.is_null() {
+        return Ok(None);
+    }
+    let parsed = match v {
+        Value::Number(n) => n.as_f64(),
+        Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
+                return Ok(None);
+            }
+            trimmed.parse::<f64>().ok()
+        }
+        _ => None,
+    };
+    let Some(fps) = parsed.filter(|f| f.is_finite() && *f > 0.0) else {
+        return Err(Error::admission(
+            AdmissionError::Invalid,
+            "fps must be a positive number or numeric string",
+        ));
+    };
+    Ok(Some(fps))
+}
+
+/// Snap optional `(width, height)`, `seconds`, and `fps` to the nearest prepared `VideoOutputVariant`.
 pub(super) fn resolve_video_variant(
     capabilities: &CoreCapabilities,
     requested_size: Option<(u32, u32)>,
     requested_seconds: Option<f64>,
+    requested_fps: Option<f64>,
 ) -> Result<(usize, &VideoOutputVariant)> {
     if capabilities.video_outputs.is_empty() {
         return Err(Error::admission(
@@ -667,28 +696,36 @@ pub(super) fn resolve_video_variant(
     let default_idx = capabilities
         .default_video_output_index()
         .unwrap_or(0);
-    if requested_size.is_none() && requested_seconds.is_none() {
+    if requested_size.is_none() && requested_seconds.is_none() && requested_fps.is_none() {
         return Ok((default_idx, &capabilities.video_outputs[default_idx]));
     }
 
     let default_var = &capabilities.video_outputs[default_idx];
+    let default_encode_fps = crate::model::video_encode_fps(default_var.fps);
+    let default_logical_fps = crate::model::video_logical_fps(default_var.fps);
     let (target_w, target_h) = requested_size.unwrap_or((default_var.width, default_var.height));
     let target_secs = requested_seconds
-        .unwrap_or_else(|| f64::from(default_var.frames) / f64::from(default_var.fps));
+        .unwrap_or_else(|| f64::from(default_var.frames) / f64::from(default_encode_fps));
+    let target_fps = requested_fps.unwrap_or(default_logical_fps);
 
     let req_log_aspect = (f64::from(target_w) / f64::from(target_h)).ln();
     let req_log_scale = 0.5 * (f64::from(target_w) * f64::from(target_h)).ln();
     let req_log_dur = target_secs.ln();
+    let req_log_fps = target_fps.ln();
 
     let mut best_idx = default_idx;
     let mut best_score = f64::INFINITY;
     for (idx, cand) in capabilities.video_outputs.iter().enumerate() {
+        let cand_encode_fps = crate::model::video_encode_fps(cand.fps);
+        let cand_logical_fps = crate::model::video_logical_fps(cand.fps);
         let cand_log_aspect = (f64::from(cand.width) / f64::from(cand.height)).ln();
         let cand_log_scale = 0.5 * (f64::from(cand.width) * f64::from(cand.height)).ln();
-        let cand_log_dur = (f64::from(cand.frames) / f64::from(cand.fps)).ln();
+        let cand_log_dur = (f64::from(cand.frames) / f64::from(cand_encode_fps)).ln();
+        let cand_log_fps = cand_logical_fps.ln();
         let score = SIZE_ASPECT_WEIGHT * (cand_log_aspect - req_log_aspect).abs()
             + SIZE_SCALE_WEIGHT * (cand_log_scale - req_log_scale).abs()
-            + DURATION_WEIGHT * (cand_log_dur - req_log_dur).abs();
+            + DURATION_WEIGHT * (cand_log_dur - req_log_dur).abs()
+            + FPS_WEIGHT * (cand_log_fps - req_log_fps).abs();
         let better = if (score - best_score).abs() <= 1e-12 {
             let best = &capabilities.video_outputs[best_idx];
             let cand_area = u64::from(cand.width) * u64::from(cand.height);
@@ -706,22 +743,367 @@ pub(super) fn resolve_video_variant(
     Ok((best_idx, &capabilities.video_outputs[best_idx]))
 }
 
+/// Maximum total Wan2.2 VAE reference latent tokens supported by the 60s Tier-2 denoise graph
+/// (`344,064` tokens = 60s @ 12.5 fps x 896x512 = 192 x 56 x 32).
+const MAX_VIDEO_REF_VAE_TOKENS: usize = 344_064;
+const REF_TIER_BASE: usize = 8_192;
+/// Upstream MAGI-2 dual-FPS reference video sampling: 2.0 fps for Qwen3.5 ViT, 12.5 fps for Wan2.2 VAE.
+const QWEN_VIDEO_VIT_FPS: f32 = 2.0;
+const QWEN_VIDEO_VIT_MAX_FRAMES: usize = 120;
+const WAN_VIDEO_VAE_FPS: f32 = 12.5;
+const WAN_VIDEO_VAE_MAX_FRAMES: usize = 750;
+/// Maximum spatial side for any single reference image fed into `vision_p4096` (`1280x1280` canvas).
+const MAX_VIDEO_REF_IMAGE_SIDE: usize = 1280;
+
+enum RawReferenceMedia {
+    Image(images::RawImagePayload),
+    Video(Vec<u8>),
+}
+
+#[derive(Default)]
+struct MultipartVideoMedia {
+    references: Vec<RawReferenceMedia>,
+    first_frame: Option<images::RawImagePayload>,
+}
+
+fn sniff_mp4_bytes(bytes: &[u8], content_type: Option<&str>) -> bool {
+    if bytes.len() >= 12 && &bytes[4..8] == b"ftyp" {
+        return true;
+    }
+    content_type.is_some_and(|ct| {
+        let mime = ct
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        matches!(mime.as_str(), "video/mp4" | "video/quicktime")
+    })
+}
+
+fn decode_base64_media_string(
+    raw: &str,
+    max_encoded_bytes: usize,
+) -> Result<(Vec<u8>, Option<String>)> {
+    use base64::Engine as _;
+
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(Error::admission(
+            AdmissionError::Image,
+            "input media string must be nonempty",
+        ));
+    }
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        return Err(Error::admission(
+            AdmissionError::Image,
+            "remote media URLs are not supported; provide base64 bytes or a base64 data URL",
+        ));
+    }
+    let (data, content_type) = if let Some(rest) = trimmed.strip_prefix("data:") {
+        let Some((meta, payload)) = rest.split_once(',') else {
+            return Err(Error::admission(
+                AdmissionError::Image,
+                "invalid media data URL; expected data:<mime>;base64,<data>",
+            ));
+        };
+        let Some(mime) = meta.strip_suffix(";base64") else {
+            return Err(Error::admission(
+                AdmissionError::Image,
+                "media data URL must use base64 encoding",
+            ));
+        };
+        (payload.trim(), Some(mime.trim().to_ascii_lowercase()))
+    } else {
+        (trimmed, None)
+    };
+    if data.len() > max_encoded_bytes.div_ceil(3).saturating_mul(4) {
+        return Err(Error::admission(
+            AdmissionError::Image,
+            "encoded media exceeds the configured byte limit",
+        ));
+    }
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(data)
+        .map_err(|error| {
+            Error::admission(
+                AdmissionError::Image,
+                format!("invalid media base64: {error}"),
+            )
+        })?;
+    if bytes.is_empty() {
+        return Err(Error::admission(
+            AdmissionError::Image,
+            "input media payload is empty",
+        ));
+    }
+    if bytes.len() > max_encoded_bytes {
+        return Err(Error::admission(
+            AdmissionError::Image,
+            "encoded media exceeds the configured byte limit",
+        ));
+    }
+    Ok((bytes, content_type))
+}
+
+fn parse_json_reference_entry(
+    value: &Value,
+    max_encoded_bytes: usize,
+    force_video: bool,
+    force_image: bool,
+) -> Result<RawReferenceMedia> {
+    let raw_str = match value {
+        Value::String(s) => s.as_str(),
+        Value::Object(obj) => {
+            if let Some(v) = obj.get("video_url").or_else(|| obj.get("image_url")) {
+                match v {
+                    Value::String(s) => s.as_str(),
+                    Value::Object(inner) => inner.get("url").and_then(Value::as_str).ok_or_else(|| {
+                        Error::admission(
+                            AdmissionError::Invalid,
+                            "media URL object requires a string 'url' field",
+                        )
+                    })?,
+                    _ => {
+                        return Err(Error::admission(
+                            AdmissionError::Invalid,
+                            "media URL field must be a string or object with a string 'url' field",
+                        ));
+                    }
+                }
+            } else if let Some(b64) = obj.get("b64_json").and_then(Value::as_str) {
+                b64
+            } else {
+                return Err(Error::admission(
+                    AdmissionError::Invalid,
+                    "media object requires an 'image_url', 'video_url', or 'b64_json' field",
+                ));
+            }
+        }
+        _ => {
+            return Err(Error::admission(
+                AdmissionError::Invalid,
+                "reference media entry must be a base64 string, data URL, or object",
+            ));
+        }
+    };
+    let (bytes, content_type) = decode_base64_media_string(raw_str, max_encoded_bytes)?;
+    let is_video = sniff_mp4_bytes(&bytes, content_type.as_deref());
+    let is_image = images::sniff_image_encoding(&bytes, content_type.as_deref()).is_some();
+    if force_video {
+        if !is_video {
+            return Err(Error::admission(
+                AdmissionError::Image,
+                "unsupported video reference format; expected H.264 MP4",
+            ));
+        }
+        return Ok(RawReferenceMedia::Video(bytes));
+    }
+    if force_image {
+        if !is_image {
+            return Err(Error::admission(
+                AdmissionError::Image,
+                "unsupported image reference format; expected PNG, JPEG, WebP, or GIF",
+            ));
+        }
+        return Ok(RawReferenceMedia::Image(images::RawImagePayload {
+            bytes,
+            content_type,
+        }));
+    }
+    if is_video {
+        Ok(RawReferenceMedia::Video(bytes))
+    } else if is_image {
+        Ok(RawReferenceMedia::Image(images::RawImagePayload {
+            bytes,
+            content_type,
+        }))
+    } else {
+        Err(Error::admission(
+            AdmissionError::Image,
+            "unsupported input_reference format; expected PNG, JPEG, WebP, GIF, or H.264 MP4",
+        ))
+    }
+}
+
+fn push_json_media_field(
+    out: &mut Vec<RawReferenceMedia>,
+    val: &Value,
+    max_encoded_bytes: usize,
+    force_video: bool,
+    force_image: bool,
+) -> Result<()> {
+    match val {
+        Value::Null => Ok(()),
+        Value::Array(items) => {
+            for item in items {
+                if !item.is_null() {
+                    out.push(parse_json_reference_entry(
+                        item,
+                        max_encoded_bytes,
+                        force_video,
+                        force_image,
+                    )?);
+                }
+            }
+            Ok(())
+        }
+        single => {
+            out.push(parse_json_reference_entry(
+                single,
+                max_encoded_bytes,
+                force_video,
+                force_image,
+            )?);
+            Ok(())
+        }
+    }
+}
+
+fn pad_rgb_edge_to_multiple_32(image: &RgbImage) -> Result<RgbImage> {
+    let w = image.width();
+    let h = image.height();
+    let pw = w.div_ceil(32) * 32;
+    let ph = h.div_ceil(32) * 32;
+    if pw == w && ph == h {
+        return Ok(image.clone());
+    }
+    let src = image.pixels();
+    let mut dst = vec![0u8; pw * ph * 3];
+    for y in 0..ph {
+        let sy = y.min(h - 1);
+        for x in 0..pw {
+            let sx = x.min(w - 1);
+            let s_off = (sy * w + sx) * 3;
+            let d_off = (y * pw + x) * 3;
+            dst[d_off..d_off + 3].copy_from_slice(&src[s_off..s_off + 3]);
+        }
+    }
+    RgbImage::new(pw, ph, dst)
+}
+
+fn fit_reference_images_to_budget(
+    processor: &crate::frontend::images::ImageProcessor,
+    raw_images: &[RgbImage],
+    max_patch_cap: usize,
+    max_side: usize,
+    available_vit_tokens: usize,
+    available_vae_tokens: usize,
+    max_prompt_tokens: usize,
+) -> Result<Vec<RgbImage>> {
+    if raw_images.is_empty() {
+        return Ok(Vec::new());
+    }
+    // First clamp every image so its longer side <= `max_side` (preserving aspect ratio).
+    let clamped: Vec<RgbImage> = raw_images
+        .iter()
+        .map(|img| {
+            let w = img.width();
+            let h = img.height();
+            let longest = w.max(h);
+            if longest <= max_side {
+                Ok(img.clone())
+            } else {
+                let scale = max_side as f64 / longest as f64;
+                let nw = ((w as f64 * scale).floor() as usize).max(32);
+                let nh = ((h as f64 * scale).floor() as usize).max(32);
+                crate::frontend::images::resize_bicubic(img, nw, nh)
+                    .map_err(|error| error.admission_context(AdmissionError::Image))
+            }
+        })
+        .collect::<Result<Vec<_>>>()?;
+
+    // Each Qwen 16x16 image patch == 1 Wan2.2 VAE latent token, and 4 patches == 1 merged ViT token.
+    // Combining both budgets into a single ViT token cap guarantees BOTH fit simultaneously for ANY count N!
+    let effective_vit_budget = available_vit_tokens.min(available_vae_tokens / 4);
+    images::fit_images_to_diffusion_budget(
+        processor,
+        &clamped,
+        max_patch_cap,
+        effective_vit_budget,
+        max_prompt_tokens,
+    )
+}
+
+fn render_video_reference_prompt(
+    frontend: &crate::frontend::Frontend,
+    has_first_frame: bool,
+    ref_is_video: &[bool],
+    text: &str,
+) -> Result<crate::frontend::RenderedPrompt> {
+    let mut content = Vec::with_capacity(ref_is_video.len() * 3 + 5);
+    let mut img_url_idx = 0usize;
+    let mut vid_url_idx = 0usize;
+    if has_first_frame {
+        content.push(json!({ "type": "text", "text": "first_frame: " }));
+        content.push(json!({
+            "type": "image_url",
+            "image_url": { "url": format!("image://{img_url_idx}") }
+        }));
+        content.push(json!({ "type": "text", "text": "\n" }));
+        img_url_idx += 1;
+    }
+    let mut fig_num = 0usize;
+    let mut vid_num = 0usize;
+    for (slot_zero, &is_video) in ref_is_video.iter().enumerate() {
+        let slot = slot_zero + 1;
+        if is_video {
+            vid_num += 1;
+            content.push(json!({
+                "type": "text",
+                "text": format!("ref_{slot} / video_{vid_num}: ")
+            }));
+            content.push(json!({
+                "type": "video_url",
+                "video_url": { "url": format!("video://{vid_url_idx}") }
+            }));
+            content.push(json!({ "type": "text", "text": "\n" }));
+            vid_url_idx += 1;
+        } else {
+            fig_num += 1;
+            content.push(json!({
+                "type": "text",
+                "text": format!("ref_{slot} / figure_{fig_num}: ")
+            }));
+            content.push(json!({
+                "type": "image_url",
+                "image_url": { "url": format!("image://{img_url_idx}") }
+            }));
+            content.push(json!({ "type": "text", "text": "\n" }));
+            img_url_idx += 1;
+        }
+    }
+    content.push(json!({
+        "type": "text",
+        "text": format!("User Prompt:\n{text}")
+    }));
+    let messages = [json!({
+        "role": "user",
+        "content": content
+    })];
+    let mut options = Map::new();
+    options.insert("add_generation_prompt".into(), Value::Bool(false));
+    frontend.render_chat(&messages, &options)
+}
+
 struct DecodedVideoRequest {
     model: Option<String>,
     prompt: String,
     requested_size: Option<(u32, u32)>,
     requested_seconds: Option<f64>,
+    requested_fps: Option<f64>,
     total_steps: u32,
     seed: u64,
     core_parameters: CoreParameters,
-    input_reference: Option<images::RawImagePayload>,
+    first_frame: Option<images::RawImagePayload>,
+    references: Vec<RawReferenceMedia>,
 }
 
 fn decode_video_object(
     state: &HttpState,
     catalog: &DiffusionCatalog,
     object: &Map<String, Value>,
-    multipart_reference: Option<images::RawImagePayload>,
+    multipart_media: MultipartVideoMedia,
 ) -> Result<DecodedVideoRequest> {
     for field in UNSUPPORTED_STANDARD_VIDEO_FIELDS {
         if let Some(value) = object.get(field)
@@ -785,6 +1167,30 @@ fn decode_video_object(
     };
 
     let requested_seconds = parse_optional_seconds(object.get("seconds"))?;
+    let requested_fps = parse_optional_fps(object.get("fps"))?;
+
+    let reference_mode = match object.get("reference_mode") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => {
+            let trimmed = s.trim().to_ascii_lowercase();
+            if trimmed.is_empty() || trimmed == "reference" {
+                None
+            } else if trimmed == "first_frame" {
+                Some("first_frame")
+            } else {
+                return Err(Error::admission(
+                    AdmissionError::Invalid,
+                    format!("unsupported reference_mode '{s}'; expected 'reference' or 'first_frame'"),
+                ));
+            }
+        }
+        Some(_) => {
+            return Err(Error::admission(
+                AdmissionError::Invalid,
+                "reference_mode must be a string",
+            ));
+        }
+    };
 
     let total_steps = match object.get("num_inference_steps") {
         None | Some(Value::Null) => catalog.default_steps,
@@ -830,38 +1236,70 @@ fn decode_video_object(
     let core_parameters =
         images::resolve_diffusion_core_parameters(&state.runtime.config().contract, object)?;
 
-    let max_encoded_bytes = state
+    let max_image_encoded_bytes = state
         .images
         .as_ref()
         .map_or(state.max_body_bytes, |img| img.limits().max_encoded_bytes);
-    let input_reference = if let Some(raw) = multipart_reference {
-        Some(raw)
-    } else if let Some(val) = object.get("input_reference")
+    let max_video_encoded_bytes = state.max_body_bytes.max(max_image_encoded_bytes);
+
+    let mut references = multipart_media.references;
+    let mut first_frame = multipart_media.first_frame;
+
+    if let Some(val) = object.get("first_frame")
         && !val.is_null()
     {
-        Some(images::parse_json_image_entry(val, max_encoded_bytes)?)
-    } else {
-        None
-    };
+        if first_frame.is_some() {
+            return Err(Error::admission(
+                AdmissionError::Invalid,
+                "only one first_frame image may be specified",
+            ));
+        }
+        first_frame = Some(images::parse_json_image_entry(val, max_image_encoded_bytes)?);
+    }
+    if let Some(val) = object.get("input_reference") {
+        push_json_media_field(&mut references, val, max_video_encoded_bytes, false, false)?;
+    }
+    for key in ["reference_images", "images", "image"] {
+        if let Some(val) = object.get(key) {
+            push_json_media_field(&mut references, val, max_image_encoded_bytes, false, true)?;
+        }
+    }
+    for key in ["video_reference", "reference_videos", "video"] {
+        if let Some(val) = object.get(key) {
+            push_json_media_field(&mut references, val, max_video_encoded_bytes, true, false)?;
+        }
+    }
+
+    if reference_mode == Some("first_frame")
+        && first_frame.is_none()
+        && references.len() == 1
+        && matches!(&references[0], RawReferenceMedia::Image(_))
+    {
+        if let RawReferenceMedia::Image(img) = references.remove(0) {
+            first_frame = Some(img);
+        }
+    }
 
     Ok(DecodedVideoRequest {
         model,
         prompt,
         requested_size,
         requested_seconds,
+        requested_fps,
         total_steps,
         seed,
         core_parameters,
-        input_reference,
+        first_frame,
+        references,
     })
 }
 
 async fn parse_multipart_video_request(
     mut multipart: Multipart,
     max_body_bytes: usize,
-) -> Result<(Map<String, Value>, Option<images::RawImagePayload>)> {
+) -> Result<(Map<String, Value>, MultipartVideoMedia)> {
     let mut object = Map::new();
-    let mut reference: Option<images::RawImagePayload> = None;
+    let mut media = MultipartVideoMedia::default();
     let mut total_bytes = 0usize;
 
     while let Some(field) = multipart.next_field().await.map_err(|e| {
@@ -888,30 +1326,95 @@ async fn parse_multipart_video_request(
             ));
         }
 
-        if name == "input_reference" || name == "image" {
-            if reference.is_some() {
-                return Err(Error::admission(
-                    AdmissionError::Invalid,
-                    "only one input_reference image is supported",
-                ));
+        match name.as_str() {
+            "first_frame" => {
+                if media.first_frame.is_some() {
+                    return Err(Error::admission(
+                        AdmissionError::Invalid,
+                        "only one first_frame image is supported",
+                    ));
+                }
+                if bytes.is_empty() {
+                    return Err(Error::admission(
+                        AdmissionError::Invalid,
+                        "first_frame must be nonempty",
+                    ));
+                }
+                if images::sniff_image_encoding(&bytes, content_type.as_deref()).is_none() {
+                    return Err(Error::admission(
+                        AdmissionError::Invalid,
+                        "unsupported first_frame image format; expected PNG, JPEG, WebP, or GIF",
+                    ));
+                }
+                media.first_frame = Some(images::RawImagePayload {
+                    bytes: bytes.to_vec(),
+                    content_type,
+                });
+                continue;
             }
-            if bytes.is_empty() {
-                return Err(Error::admission(
-                    AdmissionError::Invalid,
-                    "input_reference must be nonempty",
-                ));
+            "input_reference" | "input_reference[]" => {
+                if bytes.is_empty() {
+                    return Err(Error::admission(
+                        AdmissionError::Invalid,
+                        "input_reference must be nonempty",
+                    ));
+                }
+                if sniff_mp4_bytes(&bytes, content_type.as_deref()) {
+                    media.references.push(RawReferenceMedia::Video(bytes.to_vec()));
+                } else if images::sniff_image_encoding(&bytes, content_type.as_deref()).is_some() {
+                    media.references.push(RawReferenceMedia::Image(images::RawImagePayload {
+                        bytes: bytes.to_vec(),
+                        content_type,
+                    }));
+                } else {
+                    return Err(Error::admission(
+                        AdmissionError::Invalid,
+                        "unsupported input_reference format; expected PNG, JPEG, WebP, GIF, or H.264 MP4",
+                    ));
+                }
+                continue;
             }
-            if images::sniff_image_encoding(&bytes, content_type.as_deref()).is_none() {
-                return Err(Error::admission(
-                    AdmissionError::Invalid,
-                    "unsupported input_reference image format; expected PNG, JPEG, WebP, or GIF",
-                ));
+            "image" | "image[]" | "reference_images" | "reference_images[]" | "images" | "images[]" => {
+                if bytes.is_empty() {
+                    return Err(Error::admission(
+                        AdmissionError::Invalid,
+                        format!("{name} must be nonempty"),
+                    ));
+                }
+                if images::sniff_image_encoding(&bytes, content_type.as_deref()).is_none() {
+                    return Err(Error::admission(
+                        AdmissionError::Invalid,
+                        format!("unsupported {name} image format; expected PNG, JPEG, WebP, or GIF"),
+                    ));
+                }
+                media.references.push(RawReferenceMedia::Image(images::RawImagePayload {
+                    bytes: bytes.to_vec(),
+                    content_type,
+                }));
+                continue;
             }
-            reference = Some(images::RawImagePayload {
-                bytes: bytes.to_vec(),
-                content_type,
-            });
-            continue;
+            "video_reference"
+            | "video_reference[]"
+            | "reference_videos"
+            | "reference_videos[]"
+            | "video"
+            | "video[]" => {
+                if bytes.is_empty() {
+                    return Err(Error::admission(
+                        AdmissionError::Invalid,
+                        format!("{name} must be nonempty"),
+                    ));
+                }
+                if !sniff_mp4_bytes(&bytes, content_type.as_deref()) {
+                    return Err(Error::admission(
+                        AdmissionError::Invalid,
+                        format!("unsupported {name} video format; expected H.264 MP4"),
+                    ));
+                }
+                media.references.push(RawReferenceMedia::Video(bytes.to_vec()));
+                continue;
+            }
+            _ => {}
         }
 
         let text = std::str::from_utf8(&bytes).map_err(|_| {
@@ -921,7 +1424,7 @@ async fn parse_multipart_video_request(
             )
         })?;
         let val = match name.as_str() {
-            "model" | "prompt" | "negative_prompt" | "size" | "seconds" => {
+            "model" | "prompt" | "negative_prompt" | "size" | "seconds" | "reference_mode" => {
                 Value::String(text.to_owned())
             }
             "seed" | "num_inference_steps" => {
@@ -957,7 +1460,7 @@ async fn parse_multipart_video_request(
         object.insert(name, val);
     }
 
-    Ok((object, reference))
+    Ok((object, media))
 }
 
 fn check_model_name(
@@ -1098,7 +1601,7 @@ pub(super) async fn create(
             }
         };
         match body {
-            Value::Object(map) => Ok((map, None)),
+            Value::Object(map) => Ok((map, MultipartVideoMedia::default())),
             _ => Err(Error::admission(
                 AdmissionError::Invalid,
                 "request body must be a JSON object",
@@ -1106,12 +1609,12 @@ pub(super) async fn create(
         }
     };
 
-    let (object, multipart_ref) = match parsed {
+    let (object, multipart_media) = match parsed {
         Ok(pair) => pair,
         Err(err) => return images::rejection(&state, &req_id, "decode", err),
     };
 
-    let decoded = match decode_video_object(&state, &catalog, &object, multipart_ref) {
+    let decoded = match decode_video_object(&state, &catalog, &object, multipart_media) {
         Ok(d) => d,
         Err(err) => return images::rejection(&state, &req_id, "decode", err),
     };
@@ -1141,7 +1644,8 @@ pub(super) async fn create(
         .min(config.limits.max_sequence_tokens);
     let image_variant_count = catalog.image_variant_count;
 
-    let prepared = if let Some(raw_ref) = decoded.input_reference {
+    let has_any_visual = decoded.first_frame.is_some() || !decoded.references.is_empty();
+    let prepared = if has_any_visual {
         if !caps.image_editing {
             return images::rejection(
                 &state,
@@ -1149,7 +1653,7 @@ pub(super) async fn create(
                 "admission",
                 Error::admission(
                     AdmissionError::Feature,
-                    "loaded model core does not support image-to-video conditioning (input_reference)",
+                    "loaded model core does not support image or video reference conditioning",
                 ),
             );
         }
@@ -1164,7 +1668,24 @@ pub(super) async fn create(
                 ),
             );
         };
-        if let Err(error) = image_proc.check_batch(1, 0) {
+        let has_video_refs = decoded
+            .references
+            .iter()
+            .any(|item| matches!(item, RawReferenceMedia::Video(_)));
+        if has_video_refs && !image_proc.has_video_decoder() {
+            return images::rejection(
+                &state,
+                &req_id,
+                "admission",
+                Error::admission(
+                    AdmissionError::Feature,
+                    "loaded model core or host does not support video reference inputs",
+                ),
+            );
+        }
+        let total_media_items =
+            decoded.references.len() + usize::from(decoded.first_frame.is_some());
+        if let Err(error) = image_proc.check_batch(total_media_items, 0) {
             return images::rejection(
                 &state,
                 &req_id,
@@ -1175,6 +1696,11 @@ pub(super) async fn create(
         let prompt_text = decoded.prompt.clone();
         let req_size = decoded.requested_size;
         let req_secs = decoded.requested_seconds;
+        let req_fps = decoded.requested_fps;
+        let raw_first_frame = decoded.first_frame;
+        let raw_references = decoded.references;
+        let max_video_bytes = state.max_body_bytes;
+        let catalog_for_prep = catalog.clone();
         let max_patch_cap = catalog
             .vision_graphs
             .last()
@@ -1183,12 +1709,182 @@ pub(super) async fn create(
             .unwrap_or(0);
         let result = tokio::task::spawn_blocking(move || {
             let _permit = frontend_permit;
-            let rgb = images::decode_raw_image(&image_proc, &raw_ref)?;
-            let ref_dims = (rgb.width() as u32, rgb.height() as u32);
-            let target_size = req_size.or(Some(ref_dims));
-            let (v_idx, variant) = resolve_video_variant(&caps, target_size, req_secs)?;
-            let rendered = images::render_edit_prompt(&frontend, 1, &prompt_text)
-                .map_err(|error| error.admission_context(AdmissionError::Invalid))?;
+
+            let decoded_first_frame = match raw_first_frame {
+                Some(ref raw) => Some(images::decode_raw_image(&image_proc, raw)?),
+                None => None,
+            };
+
+            struct ProbedVideoRef {
+                mp4_bytes: Arc<[u8]>,
+                src_width: usize,
+                src_height: usize,
+                vae_chunks: usize,
+                vit_chunks: usize,
+            }
+
+            enum DecodedRefItem {
+                Image(RgbImage),
+                Video(ProbedVideoRef),
+            }
+
+            let base_video_cfg = image_proc.video_config().unwrap_or(
+                crate::frontend::images::video::VideoConfig {
+                    temporal_patch_size: 2,
+                    chunk_frames: 2,
+                    fps: WAN_VIDEO_VAE_FPS,
+                    min_frames: 2,
+                    max_frames: WAN_VIDEO_VAE_MAX_FRAMES,
+                    min_pixels: 16_384,
+                    max_pixels: 896 * 512,
+                    framing: crate::frontend::images::video::VideoFramingKind::Contiguous,
+                },
+            );
+            let vae_video_cfg = crate::frontend::images::video::VideoConfig {
+                fps: WAN_VIDEO_VAE_FPS,
+                min_frames: 2,
+                max_frames: base_video_cfg.max_frames.max(WAN_VIDEO_VAE_MAX_FRAMES),
+                min_pixels: 16_384,
+                max_pixels: base_video_cfg.max_pixels.min(896 * 512),
+                ..base_video_cfg
+            };
+            let vit_video_cfg = crate::frontend::images::video::VideoConfig {
+                fps: QWEN_VIDEO_VIT_FPS,
+                min_frames: 2,
+                max_frames: QWEN_VIDEO_VIT_MAX_FRAMES,
+                min_pixels: 16_384,
+                max_pixels: base_video_cfg.max_pixels.min(896 * 512),
+                ..base_video_cfg
+            };
+
+            let mut decoded_refs: Vec<DecodedRefItem> = Vec::with_capacity(raw_references.len());
+            let mut ref_is_video: Vec<bool> = Vec::with_capacity(raw_references.len());
+            let mut first_ref_dims: Option<(u32, u32)> = decoded_first_frame
+                .as_ref()
+                .map(|img| (img.width() as u32, img.height() as u32));
+
+            for item in raw_references {
+                match item {
+                    RawReferenceMedia::Image(raw) => {
+                        let rgb = images::decode_raw_image(&image_proc, &raw)?;
+                        if first_ref_dims.is_none() {
+                            first_ref_dims = Some((rgb.width() as u32, rgb.height() as u32));
+                        }
+                        decoded_refs.push(DecodedRefItem::Image(rgb));
+                        ref_is_video.push(false);
+                    }
+                    RawReferenceMedia::Video(mp4_vec) => {
+                        let mp4_bytes: Arc<[u8]> = Arc::from(mp4_vec);
+                        let vae_probe = image_proc
+                            .describe_video_mp4_with_config(
+                                mp4_bytes.clone(),
+                                vae_video_cfg,
+                                max_video_bytes,
+                                0,
+                            )
+                            .map_err(|error| error.admission_context(AdmissionError::Image))?;
+                        let vit_probe = image_proc
+                            .describe_video_mp4_with_config(
+                                mp4_bytes.clone(),
+                                vit_video_cfg,
+                                max_video_bytes,
+                                0,
+                            )
+                            .map_err(|error| error.admission_context(AdmissionError::Image))?;
+                        if first_ref_dims.is_none() {
+                            first_ref_dims = Some((
+                                vae_probe.description.width as u32,
+                                vae_probe.description.height as u32,
+                            ));
+                        }
+                        let vae_chunks =
+                            usize::try_from(vae_probe.description.geometry.grid_thw[0])
+                                .unwrap_or(1)
+                                .max(1);
+                        let vit_chunks =
+                            usize::try_from(vit_probe.description.geometry.grid_thw[0])
+                                .unwrap_or(1)
+                                .max(1);
+                        decoded_refs.push(DecodedRefItem::Video(ProbedVideoRef {
+                            mp4_bytes,
+                            src_width: vae_probe.description.width,
+                            src_height: vae_probe.description.height,
+                            vae_chunks,
+                            vit_chunks,
+                        }));
+                        ref_is_video.push(true);
+                    }
+                }
+            }
+
+            let target_size = req_size.or(first_ref_dims);
+            let (v_idx, variant) = resolve_video_variant(&caps, target_size, req_secs, req_fps)?;
+
+            // Resolve the active output bucket's exact maximum reference VAE latent budget.
+            let bucket_tokens = catalog_for_prep
+                .resolution(image_variant_count + v_idx)
+                .map_or(0usize, |r| r.patch_tokens as usize);
+            let is_half_fps = variant.fps == 12_500;
+            let univ_t1: u32 = if is_half_fps { 1_000_012 } else { 1_000_025 };
+            let univ_t2: u32 = if is_half_fps { 2_000_012 } else { 2_000_025 };
+            let has_tier1 = catalog_for_prep
+                .denoise_graphs_for_profile(univ_t1)
+                .next()
+                .is_some();
+            let has_tier2 = catalog_for_prep
+                .denoise_graphs_for_profile(univ_t2)
+                .next()
+                .is_some();
+            let tier2_v_ref_end = 459_520usize;
+            let tier1_v_ref_end = 195_328usize;
+            let variant_ref_max = if has_tier2 {
+                MAX_VIDEO_REF_VAE_TOKENS
+                    .min(tier2_v_ref_end.saturating_sub(bucket_tokens))
+                    .max(REF_TIER_BASE)
+            } else if has_tier1 {
+                MAX_VIDEO_REF_VAE_TOKENS
+                    .min(tier1_v_ref_end.saturating_sub(bucket_tokens))
+                    .max(REF_TIER_BASE)
+            } else {
+                REF_TIER_BASE
+            };
+
+            // Resize first_frame to exact target output resolution, edge-padding to a multiple of 32
+            // when needed (e.g. 1280x720 -> 1280x736) so Qwen3.5 2x2 merge & Wan2.2 VAE stay exact.
+            let prepared_first_frame: Option<ImageInput> = match decoded_first_frame {
+                Some(img) => {
+                    let resized = crate::frontend::images::resize_bicubic(
+                        &img,
+                        variant.width as usize,
+                        variant.height as usize,
+                    )
+                    .map_err(|error| error.admission_context(AdmissionError::Image))?;
+                    let padded = pad_rgb_edge_to_multiple_32(&resized)
+                        .map_err(|error| error.admission_context(AdmissionError::Image))?;
+                    let description = image_proc
+                        .describe_image(&padded)
+                        .map_err(|error| error.admission_context(AdmissionError::Image))?;
+                    Some(ImageInput {
+                        description,
+                        source: ImageSource::Decoded(Arc::new(padded)),
+                    })
+                }
+                None => None,
+            };
+
+            let has_first_frame = prepared_first_frame.is_some();
+            let rendered =
+                render_video_reference_prompt(&frontend, has_first_frame, &ref_is_video, &prompt_text)
+                    .map_err(|error| error.admission_context(AdmissionError::Invalid))?;
+
+            let raw_ref_images: Vec<RgbImage> = decoded_refs
+                .iter()
+                .filter_map(|item| match item {
+                    DecodedRefItem::Image(img) => Some(img.clone()),
+                    DecodedRefItem::Video(_) => None,
+                })
+                .collect();
+
             let base_tokens = rendered.token_ids.len();
             let headroom = if max_prompt_tokens >= 256 {
                 64
@@ -1196,59 +1892,282 @@ pub(super) async fn create(
                 max_prompt_tokens / 8
             };
             let reserved = base_tokens.saturating_add(headroom);
-            let mut available_image_tokens = max_prompt_tokens
+            let total_vit_budget = max_prompt_tokens
                 .saturating_sub(reserved)
                 .min(config.contract.vision.features_per_request);
-            let decoded_images = vec![rgb];
-            let build_inputs = |fitted: Vec<RgbImage>| -> Result<crate::model::PreparedInput> {
-                let shared_inputs: Vec<ImageInput> = fitted
-                    .into_iter()
-                    .map(|img| -> Result<ImageInput> {
-                        let description = image_proc
-                            .describe_image(&img)
-                            .map_err(|error| error.admission_context(AdmissionError::Image))?;
-                        Ok(ImageInput {
-                            description,
-                            source: ImageSource::Decoded(Arc::new(img)),
-                        })
-                    })
-                    .collect::<Result<Vec<_>>>()?;
-                crate::model::prepare_image_inputs(
+            let first_frame_vit_tokens = prepared_first_frame
+                .as_ref()
+                .map_or(0, |inp| inp.description.geometry.tokens);
+            let remaining_vit_after_ff = total_vit_budget.saturating_sub(first_frame_vit_tokens);
+
+            // Auto-budget ALL reference videos across BOTH decoupled streams:
+            //   1. Wan2.2 VAE stream @ 12.5 fps (up to `variant_ref_max`, up to 344,064 = 60s @ 896x512)
+            //   2. Qwen3.5 ViT stream @ 2.0 fps (fits cleanly inside `remaining_vit_after_ff`)
+            let total_vae_lat_frames: usize = decoded_refs
+                .iter()
+                .filter_map(|item| match item {
+                    DecodedRefItem::Video(v) => Some(1 + v.vae_chunks.saturating_sub(1) / 2),
+                    DecodedRefItem::Image(_) => None,
+                })
+                .sum();
+            let total_vit_chunks: usize = decoded_refs
+                .iter()
+                .filter_map(|item| match item {
+                    DecodedRefItem::Video(v) => Some(v.vit_chunks),
+                    DecodedRefItem::Image(_) => None,
+                })
+                .sum();
+
+            let img_vae_reserve = if raw_ref_images.is_empty() {
+                0
+            } else {
+                (raw_ref_images.len().saturating_mul(1024)).min(variant_ref_max / 4)
+            };
+            let video_vae_budget = variant_ref_max.saturating_sub(img_vae_reserve);
+            let per_lat_vae_patches = if total_vae_lat_frames > 0 {
+                (video_vae_budget / total_vae_lat_frames).clamp(64, 2048)
+            } else {
+                0
+            };
+
+            let img_vit_reserve = if raw_ref_images.is_empty() {
+                0
+            } else {
+                (raw_ref_images.len().saturating_mul(256)).min(remaining_vit_after_ff / 3)
+            };
+            let video_vit_budget = remaining_vit_after_ff.saturating_sub(img_vit_reserve);
+            let per_chunk_vit_patches = if total_vit_chunks > 0 {
+                ((video_vit_budget / total_vit_chunks).clamp(16, 448)).saturating_mul(4)
+            } else {
+                0
+            };
+
+            let mut prepared_video_vits: Vec<ImageInput> = Vec::new();
+            let mut prepared_video_vaes: Vec<(usize, ImageInput)> = Vec::new();
+            let mut video_vit_tokens = 0usize;
+            let mut video_vae_tokens = 0usize;
+
+            for (slot_idx, item) in decoded_refs.iter().enumerate() {
+                if let DecodedRefItem::Video(v) = item {
+                    // Guarantee both target sides stay <= 896 (vision_p2048 canvas) even for ultrawide clips.
+                    let min_s = v.src_width.min(v.src_height).max(1);
+                    let max_s = v.src_width.max(v.src_height).max(1);
+                    let canvas_pixel_cap = ((896usize * 896usize * min_s) / max_s).max(16_384);
+                    let mut v_vae_cfg = vae_video_cfg;
+                    v_vae_cfg.max_pixels = v_vae_cfg.max_pixels.min(canvas_pixel_cap);
+                    let mut v_vit_cfg = vit_video_cfg;
+                    v_vit_cfg.max_pixels = v_vit_cfg.max_pixels.min(canvas_pixel_cap);
+
+                    let vae_total_patches_cap = per_lat_vae_patches.saturating_mul(v.vae_chunks);
+                    let vae_input = image_proc
+                        .describe_video_mp4_with_config(
+                            v.mp4_bytes.clone(),
+                            v_vae_cfg,
+                            max_video_bytes,
+                            vae_total_patches_cap,
+                        )
+                        .map_err(|error| error.admission_context(AdmissionError::Image))?;
+                    let vae_g = vae_input.description.geometry;
+                    let vae_chunks = usize::try_from(vae_g.grid_thw[0]).unwrap_or(1).max(1);
+                    let vae_chunk_patches = vae_g.patches / vae_chunks;
+                    let lat_frames = 1 + vae_chunks.saturating_sub(1) / 2;
+                    video_vae_tokens = video_vae_tokens
+                        .saturating_add(lat_frames.saturating_mul(vae_chunk_patches));
+                    prepared_video_vaes.push((slot_idx, vae_input));
+
+                    let vit_total_patches_cap = per_chunk_vit_patches.saturating_mul(v.vit_chunks);
+                    let vit_input = image_proc
+                        .describe_video_mp4_with_config(
+                            v.mp4_bytes.clone(),
+                            v_vit_cfg,
+                            max_video_bytes,
+                            vit_total_patches_cap,
+                        )
+                        .map_err(|error| error.admission_context(AdmissionError::Image))?;
+                    video_vit_tokens =
+                        video_vit_tokens.saturating_add(vit_input.description.geometry.tokens);
+                    prepared_video_vits.push(vit_input);
+                }
+            }
+
+            if video_vae_tokens > variant_ref_max {
+                return Err(Error::admission(
+                    AdmissionError::Context,
+                    format!(
+                        "reference video latent tokens ({video_vae_tokens}) exceed prepared capacity of {variant_ref_max}"
+                    ),
+                ));
+            }
+            let fixed_vit = first_frame_vit_tokens.saturating_add(video_vit_tokens);
+            if fixed_vit > total_vit_budget {
+                return Err(Error::admission(
+                    AdmissionError::Context,
+                    format!(
+                        "reference media exceeds prepared vision token budget ({fixed_vit} > {total_vit_budget})"
+                    ),
+                ));
+            }
+            let mut available_image_vit_tokens = total_vit_budget.saturating_sub(fixed_vit);
+            let available_image_vae_tokens = variant_ref_max.saturating_sub(video_vae_tokens);
+
+            let build_inputs = |fitted_imgs: Vec<RgbImage>| -> Result<crate::model::PreparedInput> {
+                let mut shared_inputs: Vec<ImageInput> = Vec::with_capacity(
+                    decoded_refs.len() + usize::from(prepared_first_frame.is_some()),
+                );
+                if let Some(ref ff) = prepared_first_frame {
+                    shared_inputs.push(ff.clone());
+                }
+                let mut img_iter = fitted_imgs.into_iter();
+                let mut vid_vit_iter = prepared_video_vits.iter();
+                for item in &decoded_refs {
+                    match item {
+                        DecodedRefItem::Image(_) => {
+                            let img = img_iter.next().ok_or("missing fitted reference image")?;
+                            let description = image_proc
+                                .describe_image(&img)
+                                .map_err(|error| error.admission_context(AdmissionError::Image))?;
+                            shared_inputs.push(ImageInput {
+                                description,
+                                source: ImageSource::Decoded(Arc::new(img)),
+                            });
+                        }
+                        DecodedRefItem::Video(_) => {
+                            let vit = vid_vit_iter
+                                .next()
+                                .ok_or("missing prepared reference video ViT stream")?;
+                            shared_inputs.push(vit.clone());
+                        }
+                    }
+                }
+                let mut prepared_cond = crate::model::prepare_image_inputs(
                     &config,
                     &frontend,
                     Some(&image_proc),
                     &rendered,
                     shared_inputs,
                 )
-                .map_err(|error| error.admission_context(AdmissionError::Invalid))
+                .map_err(|error| error.admission_context(AdmissionError::Invalid))?;
+
+                // Tag each ViT vision step with `[media_kind, slot_index, chunk_index, total_chunks]`:
+                // - media_kind 2: first_frame (ViT + Wan2.2 VAE T=1 -> first_frame_latent)
+                // - media_kind 0: reference image (ViT + Wan2.2 VAE T=1 -> ref_latents)
+                // - media_kind 4: reference video 2.0 fps ViT-only chunk (ViT only)
+                let mut idx = 0usize;
+                if has_first_frame && idx < prepared_cond.conditioned_inputs.len() {
+                    prepared_cond.conditioned_inputs[idx].media_meta = [2, 0, 0, 1];
+                    idx += 1;
+                }
+                let mut vit_meta_iter = prepared_video_vits.iter();
+                for (slot_idx, item) in decoded_refs.iter().enumerate() {
+                    match item {
+                        DecodedRefItem::Image(_) => {
+                            if idx < prepared_cond.conditioned_inputs.len() {
+                                prepared_cond.conditioned_inputs[idx].media_meta =
+                                    [0, slot_idx as i32, 0, 1];
+                                idx += 1;
+                            }
+                        }
+                        DecodedRefItem::Video(_) => {
+                            if let Some(vit) = vit_meta_iter.next() {
+                                let chunks = usize::try_from(vit.description.geometry.grid_thw[0])
+                                    .unwrap_or(1)
+                                    .max(1);
+                                for c in 0..chunks {
+                                    if idx < prepared_cond.conditioned_inputs.len() {
+                                        prepared_cond.conditioned_inputs[idx].media_meta =
+                                            [4, slot_idx as i32, c as i32, chunks as i32];
+                                        idx += 1;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Append decoupled 12.5 fps Wan2.2 VAE-only video chunks (`media_kind = 3`,
+                // empty `token_span` and `feature_range` so Qwen3.5 text context stays compact).
+                for (slot_idx, vae_vid) in &prepared_video_vaes {
+                    if let ImageSource::VideoClip(clip) = &vae_vid.source {
+                        let g = vae_vid.description.geometry;
+                        let chunks = usize::try_from(g.grid_thw[0]).unwrap_or(1).max(1);
+                        let chunk_patches = g.patches / chunks;
+                        let chunk_tokens = g.tokens / chunks;
+                        let chunk_geometry = crate::frontend::images::ImageGeometry {
+                            height: g.height,
+                            width: g.width,
+                            grid_thw: [1, g.grid_thw[1], g.grid_thw[2]],
+                            patches: chunk_patches,
+                            tokens: chunk_tokens,
+                        };
+                        for c in 0..chunks {
+                            let frame_start = c * clip.chunk_frames();
+                            let frame_end =
+                                (frame_start + clip.chunk_frames()).min(clip.frame_count());
+                            let identity = vae_vid
+                                .description
+                                .video_chunk_identities
+                                .get(c)
+                                .copied()
+                                .unwrap_or(vae_vid.description.identity);
+                            prepared_cond.conditioned_inputs.push(
+                                crate::frontend::images::PreparedImageInput::new(
+                                    ImageInput {
+                                        description: crate::frontend::images::ImageDescription {
+                                            identity,
+                                            width: vae_vid.description.width,
+                                            height: vae_vid.description.height,
+                                            geometry: chunk_geometry,
+                                            video_chunk_timestamps_ms: Vec::new(),
+                                            video_chunk_identities: Vec::new(),
+                                        },
+                                        source: ImageSource::VideoChunk {
+                                            clip: clip.clone(),
+                                            frame_range: frame_start..frame_end,
+                                        },
+                                    },
+                                    0..0,
+                                    0..0,
+                                    image_proc.clone(),
+                                )
+                                .with_media_meta([3, *slot_idx as i32, c as i32, chunks as i32]),
+                            );
+                        }
+                    }
+                }
+                Ok(prepared_cond)
             };
-            let fitted = images::fit_images_to_diffusion_budget(
+
+            let fitted = fit_reference_images_to_budget(
                 &image_proc,
-                &decoded_images,
+                &raw_ref_images,
                 max_patch_cap,
-                available_image_tokens,
+                MAX_VIDEO_REF_IMAGE_SIDE,
+                available_image_vit_tokens,
+                available_image_vae_tokens,
                 max_prompt_tokens,
             )?;
             let mut prepared_cond = build_inputs(fitted)?;
-            if prepared_cond.tokens.len() > max_prompt_tokens {
+            if prepared_cond.tokens.len() > max_prompt_tokens && !raw_ref_images.is_empty() {
                 let overshoot = prepared_cond.tokens.len() - max_prompt_tokens;
-                available_image_tokens = available_image_tokens.saturating_sub(overshoot);
-                let refitted = images::fit_images_to_diffusion_budget(
+                available_image_vit_tokens = available_image_vit_tokens.saturating_sub(overshoot);
+                let refitted = fit_reference_images_to_budget(
                     &image_proc,
-                    &decoded_images,
+                    &raw_ref_images,
                     max_patch_cap,
-                    available_image_tokens,
+                    MAX_VIDEO_REF_IMAGE_SIDE,
+                    available_image_vit_tokens,
+                    available_image_vae_tokens,
                     max_prompt_tokens,
                 )?;
                 prepared_cond = build_inputs(refitted)?;
-                if prepared_cond.tokens.len() > max_prompt_tokens {
-                    return Err(Error::admission(
-                        AdmissionError::Context,
-                        format!(
-                            "prompt exceeds prepared diffusion token capacity of {max_prompt_tokens}"
-                        ),
-                    ));
-                }
+            }
+            if prepared_cond.tokens.len() > max_prompt_tokens {
+                return Err(Error::admission(
+                    AdmissionError::Context,
+                    format!(
+                        "prompt exceeds prepared diffusion token capacity of {max_prompt_tokens}"
+                    ),
+                ));
             }
             Ok::<_, Error>((
                 prepared_cond.tokens,
@@ -1257,7 +2176,7 @@ pub(super) async fn create(
                 prepared_cond.conditioned_inputs,
                 image_variant_count + v_idx,
                 format!("{}x{}", variant.width, variant.height),
-                format_video_seconds(variant.frames, variant.fps),
+                format_video_seconds(variant.frames, crate::model::video_encode_fps(variant.fps)),
             ))
         })
         .await;
@@ -1277,9 +2196,10 @@ pub(super) async fn create(
         let prompt_text = decoded.prompt.clone();
         let req_size = decoded.requested_size;
         let req_secs = decoded.requested_seconds;
+        let req_fps = decoded.requested_fps;
         let result = tokio::task::spawn_blocking(move || {
             let _permit = frontend_permit;
-            let (v_idx, variant) = resolve_video_variant(&caps, req_size, req_secs)?;
+            let (v_idx, variant) = resolve_video_variant(&caps, req_size, req_secs, req_fps)?;
             let prompt_tokens = frontend
                 .render_prompt(&prompt_text)
                 .map_err(|e| Error::admission(AdmissionError::Invalid, e.to_string()))?;
@@ -1290,7 +2210,7 @@ pub(super) async fn create(
                 Vec::new(),
                 image_variant_count + v_idx,
                 format!("{}x{}", variant.width, variant.height),
-                format_video_seconds(variant.frames, variant.fps),
+                format_video_seconds(variant.frames, crate::model::video_encode_fps(variant.fps)),
             ))
         })
         .await;
@@ -1989,14 +2909,14 @@ mod tests {
     #[test]
     fn resolves_and_snaps_video_variants_by_size_and_seconds() {
         let caps = test_video_caps();
-        let (idx, v) = resolve_video_variant(&caps, None, None).unwrap();
+        let (idx, v) = resolve_video_variant(&caps, None, None, None).unwrap();
         assert_eq!(idx, 0);
         assert_eq!((v.width, v.height, v.frames), (1280, 720, 121));
 
-        let (idx, _) = resolve_video_variant(&caps, Some((1280, 720)), Some(10.0)).unwrap();
+        let (idx, _) = resolve_video_variant(&caps, Some((1280, 720)), Some(10.0), None).unwrap();
         assert_eq!(idx, 1);
 
-        let (idx, _) = resolve_video_variant(&caps, Some((704, 1280)), Some(5.0)).unwrap();
+        let (idx, _) = resolve_video_variant(&caps, Some((704, 1280)), Some(5.0), None).unwrap();
         assert_eq!(idx, 2);
 
         assert_eq!(format_video_seconds(120, 24), "5");

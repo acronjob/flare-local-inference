@@ -266,7 +266,10 @@ fn validate_diffusion_inner(
         }
     }
     for &patch_tokens in &denoise_patch_tokens {
-        if !decode_patch_tokens.contains(&patch_tokens) {
+        let is_universal_profile = matches!(patch_tokens, 1_000_012 | 1_000_025 | 2_000_012 | 2_000_025);
+        if !decode_patch_tokens.contains(&patch_tokens)
+            && !(is_universal_profile && !decode_patch_tokens.is_empty())
+        {
             return Err(format!(
                 "diffusion_denoise token_capacity {patch_tokens} matches no diffusion_decode graph"
             )

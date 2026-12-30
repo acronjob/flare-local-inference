@@ -169,13 +169,19 @@ impl ModelCatalog {
                 .video_outputs
                 .iter()
                 .map(|variant| {
+                    let encode_fps = crate::model::video_encode_fps(variant.fps);
+                    let fps_json = if variant.fps > 1000 {
+                        json!(crate::model::video_logical_fps(variant.fps))
+                    } else {
+                        json!(variant.fps)
+                    };
                     json!({
                         "size": format!("{}x{}", variant.width, variant.height),
                         "width": variant.width,
                         "height": variant.height,
                         "frames": variant.frames,
-                        "fps": variant.fps,
-                        "seconds": super::videos::format_video_seconds(variant.frames, variant.fps),
+                        "fps": fps_json,
+                        "seconds": super::videos::format_video_seconds(variant.frames, encode_fps),
                         "has_audio": variant.audio.is_some(),
                         "default": variant.default_variant,
                     })
@@ -186,12 +192,35 @@ impl ModelCatalog {
                 .map(|variant| format!("{}x{}", variant.width, variant.height))
                 .unwrap_or_default();
             let default_video_seconds = default_variant
-                .map(|variant| super::videos::format_video_seconds(variant.frames, variant.fps))
+                .map(|variant| {
+                    super::videos::format_video_seconds(
+                        variant.frames,
+                        crate::model::video_encode_fps(variant.fps),
+                    )
+                })
                 .unwrap_or_default();
+            let default_video_fps = default_variant
+                .map(|variant| {
+                    if variant.fps > 1000 {
+                        json!(crate::model::video_logical_fps(variant.fps))
+                    } else {
+                        json!(variant.fps)
+                    }
+                })
+                .unwrap_or(json!(0));
             flare.insert("video_variants".into(), json!(video_variants));
             flare.insert("default_video_size".into(), json!(default_video_size));
             flare.insert("default_video_seconds".into(), json!(default_video_seconds));
+            flare.insert("default_video_fps".into(), default_video_fps);
             flare.insert("video_i2v".into(), json!(capabilities.image_editing));
+            flare.insert("video_reference_images".into(), json!(capabilities.image_editing));
+            let has_video_in = capabilities
+                .input_modalities
+                .contains(&crate::model::Modality::Video);
+            flare.insert(
+                "video_reference_videos".into(),
+                json!(capabilities.image_editing && has_video_in),
+            );
         }
         if let Some(dim) = capabilities.embedding_dim {
             flare.insert("embedding_dim".into(), json!(dim));

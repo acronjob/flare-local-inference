@@ -606,6 +606,78 @@ impl ImageProcessor {
     }
 
     /// Geometry of one video chunk (one `VISION` graph execution unit) within a clip of
+    /// `chunk_count` temporal chunks under an explicit `VideoConfig` and total patch budget.
+    pub fn video_chunk_geometry_for_cfg(
+        &self,
+        width: usize,
+        height: usize,
+        chunk_count: usize,
+        cfg: video::VideoConfig,
+        max_total_patches: usize,
+    ) -> Result<ImageGeometry> {
+        if chunk_count == 0 {
+            return Err(Error::frontend(FrontendError::Input(Failure::new(
+                "video must contain at least one temporal chunk",
+            ))));
+        }
+        match &self.profile {
+            Profile::Qwen(qwen) => {
+                let mut eff_max = cfg.max_pixels;
+                let max_total = max_total_patches;
+                let patch_area = qwen.patches.patch_size * qwen.patches.patch_size;
+                if max_total > 0 {
+                    let per_chunk = (max_total / chunk_count.max(1))
+                        .min(self.limits.max_patches_per_image);
+                    eff_max = eff_max.min(per_chunk.saturating_mul(patch_area).max(cfg.min_pixels));
+                }
+                let mut geom = qwen
+                    .patches
+                    .geometry_with_bounds(width, height, cfg.min_pixels, eff_max)?;
+                // Step down if smart-resize rounding nudged `geom.patches * chunk_count` over `max_total`.
+                while max_total > 0
+                    && geom.patches.saturating_mul(chunk_count) > max_total
+                    && eff_max > cfg.min_pixels
+                {
+                    eff_max = (eff_max * 9 / 10).max(cfg.min_pixels);
+                    geom = qwen
+                        .patches
+                        .geometry_with_bounds(width, height, cfg.min_pixels, eff_max)?;
+                }
+                Ok(geom)
+            }
+            Profile::Glm(_) => glm::video_geometry(self.limits, width, height, &cfg, chunk_count),
+            _ => Err(Error::frontend(FrontendError::Input(Failure::new(
+                "prepared image profile does not support video inputs",
+            )))),
+        }
+    }
+
+    /// Geometry of a sampled video clip with `chunk_count` temporal chunks under an explicit `VideoConfig`.
+    pub fn video_clip_geometry_for_cfg(
+        &self,
+        width: usize,
+        height: usize,
+        chunk_count: usize,
+        cfg: video::VideoConfig,
+        max_total_patches: usize,
+    ) -> Result<ImageGeometry> {
+        let chunk = self.video_chunk_geometry_for_cfg(width, height, chunk_count, cfg, max_total_patches)?;
+        let patches = chunk.patches.checked_mul(chunk_count).ok_or_else(|| {
+            Error::frontend(FrontendError::Input(Failure::new("patch count overflow")))
+        })?;
+        let tokens = chunk.tokens.checked_mul(chunk_count).ok_or_else(|| {
+            Error::frontend(FrontendError::Input(Failure::new("token count overflow")))
+        })?;
+        Ok(ImageGeometry {
+            height: chunk.height,
+            width: chunk.width,
+            grid_thw: [chunk_count as i64, chunk.grid_thw[1], chunk.grid_thw[2]],
+            patches,
+            tokens,
+        })
+    }
+
+    /// Geometry of one video chunk (one `VISION` graph execution unit) within a clip of
     /// `chunk_count` temporal chunks.
     pub fn video_chunk_geometry(
         &self,
@@ -613,26 +685,17 @@ impl ImageProcessor {
         height: usize,
         chunk_count: usize,
     ) -> Result<ImageGeometry> {
-        if chunk_count == 0 {
-            return Err(Error::frontend(FrontendError::Input(Failure::new(
-                "video must contain at least one temporal chunk",
-            ))));
-        }
         let cfg = self.video.ok_or_else(|| {
             Error::frontend(FrontendError::Input(Failure::new(
                 "prepared model does not declare video settings",
             )))
         })?;
-        match &self.profile {
-            Profile::Qwen(qwen) => {
-                qwen.patches
-                    .geometry_with_bounds(width, height, cfg.min_pixels, cfg.max_pixels)
-            }
-            Profile::Glm(_) => glm::video_geometry(self.limits, width, height, &cfg, chunk_count),
-            _ => Err(Error::frontend(FrontendError::Input(Failure::new(
-                "prepared image profile does not support video inputs",
-            )))),
-        }
+        let max_total = if self.limits.max_total_patches <= 16_384 {
+            self.limits.max_total_patches.min(12_288)
+        } else {
+            self.limits.max_total_patches
+        };
+        self.video_chunk_geometry_for_cfg(width, height, chunk_count, cfg, max_total)
     }
 
     /// Geometry of a sampled video clip with `chunk_count` temporal chunks.

@@ -25,7 +25,8 @@ use crate::{
 pub use admission::{Admission, AdmissionGrammar};
 pub use capabilities::{
     AudioOutputSpec, AudioOutputVariant, CoreCapabilities, ImageOutputVariant, Modality,
-    SpeechCapabilities, TranscriptionCapabilities, VideoOutputVariant,
+    SpeechCapabilities, TranscriptionCapabilities, VideoOutputVariant, video_encode_fps,
+    video_logical_fps,
 };
 pub use contract::PreparedContract;
 pub use inputs::{InputStep, pack_inputs};

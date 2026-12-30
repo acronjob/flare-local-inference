@@ -431,9 +431,14 @@ impl DiffusionCatalog {
                     }
                 }
                 GraphKind::DiffusionDenoise => {
+                    let is_universal_profile = matches!(
+                        graph.token_capacity,
+                        1_000_012 | 1_000_025 | 2_000_012 | 2_000_025
+                    );
                     if !resolutions
                         .iter()
                         .any(|res| res.patch_tokens == graph.token_capacity as u64)
+                        && !(is_universal_profile && !resolutions.is_empty())
                     {
                         return Err(format!(
                             "diffusion_denoise graph {} token_capacity {} matches no declared decode resolution",
@@ -1145,6 +1150,15 @@ impl RequestScheduler {
     }
 
     pub fn admit_diffusion(&mut self, spec: DiffusionRequestSpec) -> Result<RequestHandle> {
+        self.admit_diffusion_with_profile(spec, None, true)
+    }
+
+    pub fn admit_diffusion_with_profile(
+        &mut self,
+        spec: DiffusionRequestSpec,
+        denoise_profile_override: Option<u32>,
+        check_feature_sum: bool,
+    ) -> Result<RequestHandle> {
         let has_vision = !spec.vision_patches.is_empty();
         let (encode_graph_index, encode_cost_key, denoise_profile, decode_graph_index, decode_cost_key) = {
             let diff = self.diffusion_state()?;
@@ -1157,6 +1171,18 @@ impl RequestScheduler {
                         "unknown diffusion resolution index",
                     )
                 })?;
+            let resolved_profile = match denoise_profile_override {
+                Some(profile) => {
+                    if diff.catalog.denoise_graphs_for_profile(profile).next().is_none() {
+                        return Err(crate::Error::admission(
+                            crate::AdmissionError::Invalid,
+                            "unknown diffusion denoise profile override",
+                        ));
+                    }
+                    profile
+                }
+                None => resolution.patch_tokens as u32,
+            };
             if spec.total_steps == 0
                 || spec.total_steps < diff.catalog.min_steps
                 || spec.total_steps > diff.catalog.max_steps
@@ -1205,15 +1231,17 @@ impl RequestScheduler {
                             "diffusion image patch count exceeds prepared vision graph capacity",
                         ));
                     }
-                    total_features = total_features
-                        .checked_add(patches / merge)
-                        .filter(|&total| total <= max_features)
-                        .ok_or_else(|| {
-                            crate::Error::admission(
-                                crate::AdmissionError::Invalid,
-                                "diffusion images exceed prepared vision feature storage",
-                            )
-                        })?;
+                    if check_feature_sum {
+                        total_features = total_features
+                            .checked_add(patches / merge)
+                            .filter(|&total| total <= max_features)
+                            .ok_or_else(|| {
+                                crate::Error::admission(
+                                    crate::AdmissionError::Invalid,
+                                    "diffusion images exceed prepared vision feature storage",
+                                )
+                            })?;
+                    }
                 }
             }
             if self.active_request_count() >= self.limits.max_active {
@@ -1225,7 +1253,7 @@ impl RequestScheduler {
             (
                 encode_graph.graph_index,
                 encode_graph.cost_key(),
-                resolution.patch_tokens as u32,
+                resolved_profile,
                 decode_graph.graph_index,
                 decode_graph.cost_key(),
             )

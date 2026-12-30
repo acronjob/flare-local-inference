@@ -70,6 +70,7 @@ pub(crate) fn tensor_layout(
         (ImageLayoutKind::Step, "vision_cu_seqlens") => (Int32, super::step::MAX_VIEWS + 1),
         (_, "vision_cu_seqlens") => (Int32, 2),
         (_, "vision_num_patches" | "vision_feature_offset") => (Int32, 1),
+        (ImageLayoutKind::Qwen, "vision_media_meta") => (Int32, 4),
         (
             ImageLayoutKind::Bracketed | ImageLayoutKind::Mimo
             | ImageLayoutKind::Deepseek | ImageLayoutKind::DeepseekRowMajor
@@ -117,6 +118,24 @@ pub(crate) fn prepare(
     image: usize,
     destination_feature_offset: usize,
 ) -> Result<UploadBatch> {
+    prepare_with_meta(
+        config,
+        handle,
+        images,
+        image,
+        destination_feature_offset,
+        [0, 0, 0, 1],
+    )
+}
+
+pub(crate) fn prepare_with_meta(
+    config: &ModelConfig,
+    handle: RequestHandle,
+    images: &ProcessedImages,
+    image: usize,
+    destination_feature_offset: usize,
+    media_meta: [i32; 4],
+) -> Result<UploadBatch> {
     let geometry = images.geometry.get(image).ok_or("missing scheduled image")?;
     if destination_feature_offset.checked_add(geometry.tokens)
         .is_none_or(|end| end > config.contract.vision.features_per_request) {
@@ -126,7 +145,9 @@ pub(crate) fn prepare(
     match config.contract.frontend.image_layout
         .ok_or("image layout is not prepared")? {
         ImageLayoutKind::Bracketed => bracketed(config, handle, images, image, destination_feature_offset),
-        ImageLayoutKind::Qwen | ImageLayoutKind::Glm => merged_grid(config, handle, images, image, destination_feature_offset),
+        ImageLayoutKind::Qwen | ImageLayoutKind::Glm => {
+            merged_grid(config, handle, images, image, destination_feature_offset, media_meta)
+        }
         ImageLayoutKind::Mimo => mimo(config, handle, images, image, destination_feature_offset),
         ImageLayoutKind::Deepseek | ImageLayoutKind::DeepseekRowMajor => deepseek(config, handle, images, image, destination_feature_offset),
         ImageLayoutKind::Moonvit | ImageLayoutKind::Radio => spatial_merge(config, handle, images, image, destination_feature_offset),
@@ -142,6 +163,7 @@ fn merged_grid(
     images: &ProcessedImages,
     image: usize,
     destination_feature_offset: usize,
+    media_meta: [i32; 4],
 ) -> Result<UploadBatch> {
     let pixel_width = if matches!(
         config.contract.frontend.image_layout,
@@ -261,6 +283,9 @@ fn merged_grid(
         0,
         [destination_feature_offset as i32],
     );
+    if config.contract.frontend.image_layout == Some(ImageLayoutKind::Qwen) {
+        staging.i32("vision_media_meta", 0, media_meta);
+    }
     Ok(staging)
 }
 
@@ -443,7 +468,14 @@ fn spatial_merge(
     {
         return Err("invalid spatial merge vision grid".into());
     }
-    let mut staging = merged_grid(config, handle, images, image, destination_feature_offset)?;
+    let mut staging = merged_grid(
+        config,
+        handle,
+        images,
+        image,
+        destination_feature_offset,
+        [0, 0, 0, 1],
+    )?;
     let mut indices = Vec::with_capacity(geometry.patches);
     for y in (0..h).step_by(2) {
         for x in (0..w).step_by(2) {
@@ -504,7 +536,14 @@ fn step(
     {
         return Err("invalid Step image geometry".into());
     }
-    let mut staging = merged_grid(config, handle, images, image, destination_feature_offset)?;
+    let mut staging = merged_grid(
+        config,
+        handle,
+        images,
+        image,
+        destination_feature_offset,
+        [0, 0, 0, 1],
+    )?;
     let mut cu = vec![0];
     let (mut first, mut second) = (vec![], vec![]);
     let mut base = 0;

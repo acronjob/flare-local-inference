@@ -1131,7 +1131,42 @@ pub(super) fn admit_one_diffusion(
             total_steps: item.request.total_steps,
             vision_patches,
         };
-        match scheduler.admit_diffusion(spec) {
+        let ref_vae_tokens: usize = item
+            .request
+            .vision_images
+            .iter()
+            .map(|img| match img.media_meta[0] {
+                0 => img.geometry.patches,
+                1 | 3 if img.media_meta[2] == 0 || img.media_meta[2] % 2 == 0 => {
+                    img.geometry.patches
+                }
+                _ => 0,
+            })
+            .sum();
+        let denoise_profile_override = scheduler
+            .diffusion_catalog()
+            .and_then(|cat| {
+                let res = cat.resolution(item.request.resolution_index)?;
+                if ref_vae_tokens <= 8_192 {
+                    return None;
+                }
+                let is_half_fps = res.fps() == 12_500;
+                let univ_t1: u32 = if is_half_fps { 1_000_012 } else { 1_000_025 };
+                let univ_t2: u32 = if is_half_fps { 2_000_012 } else { 2_000_025 };
+                let v_est = res.patch_tokens as usize;
+                if v_est.saturating_add(ref_vae_tokens) <= 195_328
+                    && cat.denoise_graphs_for_profile(univ_t1).next().is_some()
+                {
+                    Some(univ_t1)
+                } else if cat.denoise_graphs_for_profile(univ_t2).next().is_some() {
+                    Some(univ_t2)
+                } else if cat.denoise_graphs_for_profile(univ_t1).next().is_some() {
+                    Some(univ_t1)
+                } else {
+                    None
+                }
+            });
+        match scheduler.admit_diffusion_with_profile(spec, denoise_profile_override, false) {
             Ok(handle) => {
                 let slot = handle.slot as usize;
                 let image_slot = scheduler.diffusion_image_slot(handle)?;
@@ -1361,7 +1396,7 @@ pub(super) fn apply_diffusion_completion(
                     };
                     if clip.width != expected_res.width
                         || clip.height != expected_res.height
-                        || clip.fps != expected_res.fps()
+                        || clip.fps != crate::model::video_encode_fps(expected_res.fps())
                         || clip.frames.len() != expected_res.frames() as usize
                     {
                         entry.incoming.fail(Error::execution(
@@ -1573,20 +1608,20 @@ where
             .image_slot
             .ok_or("diffusion vision request lacks an image feature slot")?;
         let image_index = active_diff.next_image;
-        let destination_feature_offset = active_diff
+        let vision_item = active_diff
             .incoming
             .request
             .vision_images
             .get(image_index)
-            .ok_or("missing diffusion vision image")?
-            .feature_range
-            .start;
+            .ok_or("missing diffusion vision image")?;
+        let destination_feature_offset = vision_item.feature_range.start;
+        let media_meta = vision_item.media_meta;
         let prepared = active_diff
             .prepared_image
             .as_ref()
             .ok_or("missing prepared diffusion vision inputs")?;
         let vision_inputs = vision_inputs.ok_or("diffusion vision packer is not initialized")?;
-        vision_inputs.pack_vision_step(
+        vision_inputs.pack_vision_step_with_meta(
             token_capacity,
             config,
             handle,
@@ -1594,6 +1629,7 @@ where
             prepared,
             0,
             destination_feature_offset,
+            media_meta,
         )?;
         scheduler.commit_diffusion(plan, fence)?;
         active_diff.prepared_image = None;

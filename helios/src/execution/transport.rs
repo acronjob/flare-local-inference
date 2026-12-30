@@ -2986,7 +2986,7 @@ impl GraphExecutor {
                         width: item.width,
                         height: item.height,
                         frame_count: item.frames as usize,
-                        fps: item.fps,
+                        fps: crate::model::video_encode_fps(item.fps),
                     };
                     // SAFETY: `frame.transferred` has completed on the non-pipelined decode
                     // graph, so `item.device_address` holds the complete NV12 sequence and

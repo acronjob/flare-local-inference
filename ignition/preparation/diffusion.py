@@ -14,8 +14,12 @@ from . import runtime_core_pb2 as pb
 _IMAGE_OUTPUT_KINDS = frozenset({
     pb.IMAGE_RGB_U8,
     pb.IMAGE_RGBA_U8,
+    pb.VIDEO_RGB_U8,
+    pb.VIDEO_NV12_U8,
     "IMAGE_RGB_U8",
     "IMAGE_RGBA_U8",
+    "VIDEO_RGB_U8",
+    "VIDEO_NV12_U8",
 })
 
 

@@ -298,6 +298,10 @@ pub struct PreparedImageInput {
     pub feature_range: Range<usize>,
     pub geometry: ImageGeometry,
     pub source: ImageSource,
+    /// Optional structured media metadata `[media_kind, media_index, chunk_index, total_chunks]`
+    /// uploaded to vision graphs that bind `vision_media_meta` (`0` = ref image, `1` = ref video
+    /// chunk, `2` = first frame).
+    pub media_meta: [i32; 4],
     processor: Arc<ImageProcessor>,
 }
 
@@ -308,6 +312,7 @@ impl std::fmt::Debug for PreparedImageInput {
             .field("token_span", &self.token_span)
             .field("feature_range", &self.feature_range)
             .field("geometry", &self.geometry)
+            .field("media_meta", &self.media_meta)
             .finish()
     }
 }
@@ -325,8 +330,14 @@ impl PreparedImageInput {
             token_span,
             feature_range,
             source: input.source,
+            media_meta: [0, 0, 0, 1],
             processor,
         }
+    }
+
+    pub fn with_media_meta(mut self, media_meta: [i32; 4]) -> Self {
+        self.media_meta = media_meta;
+        self
     }
 
     #[cfg(feature = "server")]
@@ -614,14 +625,31 @@ impl ImageProcessor {
     /// chunk timestamps, content-addressed chunk identities, and the keyframe seek plan for
     /// lazy windowed decode during `ImagePreparation`.
     pub fn describe_video_mp4(&self, mp4_bytes: Arc<[u8]>) -> Result<ImageInput> {
-        use sha2::{Digest, Sha256};
-
         let cfg = self.video.ok_or_else(|| {
             crate::Error::frontend(crate::FrontendError::Input(crate::Failure::new(
                 "prepared model does not support video inputs",
             )))
         })?;
-        if mp4_bytes.len() > self.limits.max_encoded_bytes {
+        let max_total = if self.limits.max_total_patches <= 16_384 {
+            self.limits.max_total_patches.min(12_288)
+        } else {
+            self.limits.max_total_patches
+        };
+        self.describe_video_mp4_with_config(mp4_bytes, cfg, self.limits.max_encoded_bytes, max_total)
+    }
+
+    /// Probe MP4 metadata under an explicit `VideoConfig` (e.g. dual-FPS 2 fps ViT vs 12.5 fps VAE)
+    /// and caller-supplied total patch budget (for multi-video / multi-image auto-budgeting).
+    pub fn describe_video_mp4_with_config(
+        &self,
+        mp4_bytes: Arc<[u8]>,
+        cfg: super::video::VideoConfig,
+        max_encoded_bytes: usize,
+        max_total_patches: usize,
+    ) -> Result<ImageInput> {
+        use sha2::{Digest, Sha256};
+
+        if mp4_bytes.len() > max_encoded_bytes {
             return Err(crate::Error::frontend(crate::FrontendError::Input(
                 crate::Failure::new("encoded video exceeds the configured byte limit"),
             )));
@@ -641,10 +669,17 @@ impl ImageProcessor {
         if chunk_count != frame_count.div_ceil(cfg.chunk_frames) {
             return Err("video timestamp count does not match sampled frame count".into());
         }
-        let geometry = self.video_clip_geometry(probe.width, probe.height, chunk_count)?;
+        let geometry =
+            self.video_clip_geometry_for_cfg(probe.width, probe.height, chunk_count, cfg, max_total_patches)?;
         let (target_width, target_height) =
             self.video_frame_target_size(probe.width, probe.height, geometry, chunk_count)?;
-        let mp4_sha256: [u8; 32] = Sha256::digest(&mp4_bytes).into();
+        let mut domain_hash = Sha256::new();
+        domain_hash.update(&mp4_bytes);
+        domain_hash.update(cfg.fps.to_bits().to_le_bytes());
+        domain_hash.update((target_width as u64).to_le_bytes());
+        domain_hash.update((target_height as u64).to_le_bytes());
+        domain_hash.update((chunk_count as u64).to_le_bytes());
+        let mp4_sha256: [u8; 32] = domain_hash.finalize().into();
         let chunk_identities: Vec<[u8; 32]> = (0..chunk_count)
             .map(|chunk| self.video_chunk_semantic_identity(&mp4_sha256, chunk))
             .collect();
@@ -694,7 +729,23 @@ impl ImageProcessor {
                 if i.is_video() {
                     let chunks = usize::try_from(i.geometry.grid_thw[0])
                         .map_err(|_| crate::Error::from("invalid video temporal chunk count"))?;
-                    self.video_clip_geometry(i.width, i.height, chunks)
+                    let h_grid = usize::try_from(i.geometry.grid_thw[1])
+                        .map_err(|_| crate::Error::from("invalid video height grid"))?;
+                    let w_grid = usize::try_from(i.geometry.grid_thw[2])
+                        .map_err(|_| crate::Error::from("invalid video width grid"))?;
+                    let per_chunk = h_grid.checked_mul(w_grid).unwrap_or(0);
+                    let total_patches = per_chunk.checked_mul(chunks).unwrap_or(0);
+                    let merge = self.limits.patches_per_feature.max(1);
+                    if chunks > 0
+                        && per_chunk > 0
+                        && per_chunk <= self.limits.max_patches_per_image
+                        && total_patches == i.geometry.patches
+                        && i.geometry.tokens.checked_mul(merge) == Some(total_patches)
+                    {
+                        Ok(i.geometry)
+                    } else {
+                        self.video_clip_geometry(i.width, i.height, chunks)
+                    }
                 } else {
                     self.geometry(i.width, i.height)
                 }

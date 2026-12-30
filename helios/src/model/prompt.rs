@@ -139,8 +139,12 @@ pub fn prepare_image_inputs(
         let geometry = images.iter().map(|i| i.geometry).collect::<Vec<_>>();
         let mut feature_offset = 0;
         let mut expansion_offset = 0;
-        for ((input, geometry), (original, additional)) in inputs.into_iter().zip(&geometry)
-            .zip(&prepared.token_expansions) {
+        for (media_idx, ((input, geometry), (original, additional))) in inputs
+            .into_iter()
+            .zip(&geometry)
+            .zip(&prepared.token_expansions)
+            .enumerate()
+        {
             let start = original + expansion_offset;
             let span_end = start + additional + 1;
             if let crate::frontend::images::ImageSource::VideoClip(clip) = input.source {
@@ -202,7 +206,8 @@ pub fn prepare_image_inputs(
                             run_start..run_end,
                             feature_offset..feature_offset + chunk_tokens,
                             processor.clone(),
-                        ),
+                        )
+                        .with_media_meta([1, media_idx as i32, chunk as i32, chunks as i32]),
                     );
                     feature_offset += chunk_tokens;
                 }
@@ -213,12 +218,15 @@ pub fn prepare_image_inputs(
                     return Err("video chunk token span has unexpected trailing visual tokens".into());
                 }
             } else {
-                prepared.conditioned_inputs.push(crate::frontend::images::PreparedImageInput::new(
-                    input,
-                    start..span_end,
-                    feature_offset..feature_offset + geometry.tokens,
-                    processor.clone(),
-                ));
+                prepared.conditioned_inputs.push(
+                    crate::frontend::images::PreparedImageInput::new(
+                        input,
+                        start..span_end,
+                        feature_offset..feature_offset + geometry.tokens,
+                        processor.clone(),
+                    )
+                    .with_media_meta([0, media_idx as i32, 0, 1]),
+                );
                 feature_offset += geometry.tokens;
             }
             expansion_offset += additional;

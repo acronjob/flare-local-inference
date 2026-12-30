@@ -487,17 +487,43 @@ impl Inputs {
         image: usize,
         destination_feature_offset: usize,
     ) -> Result<()> {
+        self.pack_vision_step_with_meta(
+            token_capacity,
+            config,
+            handle,
+            image_slot,
+            images,
+            image,
+            destination_feature_offset,
+            [0, 0, 0, 1],
+        )
+    }
+
+    #[cfg(feature = "images")]
+    #[allow(clippy::too_many_arguments)]
+    pub fn pack_vision_step_with_meta(
+        &mut self,
+        token_capacity: usize,
+        config: &ModelConfig,
+        handle: crate::scheduler::RequestHandle,
+        image_slot: usize,
+        images: &crate::frontend::images::ProcessedImages,
+        image: usize,
+        destination_feature_offset: usize,
+        media_meta: [i32; 4],
+    ) -> Result<()> {
         let graph_index = self.media_encoder_graph_index(
             GraphKind::Vision,
             Some(token_capacity),
             "vision submission lacks a prepared packing plan",
         )?;
-        let tensors = crate::frontend::images::packing::prepare(
+        let tensors = crate::frontend::images::packing::prepare_with_meta(
             config,
             handle,
             images,
             image,
             destination_feature_offset,
+            media_meta,
         )?;
         let tensors = tensors.uploads();
         self.pack_media_encoder_inputs(graph_index, handle, |staging, input| {
