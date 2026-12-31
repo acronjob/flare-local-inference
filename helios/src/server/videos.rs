@@ -1135,6 +1135,77 @@ struct DecodedVideoRequest {
     references: Vec<RawReferenceMedia>,
 }
 
+fn resolve_video_core_parameters(
+    contract: &crate::model::PreparedContract,
+    object: &Map<String, Value>,
+) -> Result<CoreParameters> {
+    let preset = match object.get("sparse_attn") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => {
+            let trimmed = s.trim().to_ascii_lowercase();
+            if trimmed.is_empty() {
+                None
+            } else {
+                let values = match trimmed.as_str() {
+                    "off" | "dense" | "none" => (0.0f64, 0.0f64, 1.0f64),
+                    "quality" => (0.90f64, 0.40f64, 0.31f64),
+                    "balanced" => (1.40f64, 0.60f64, 0.12f64),
+                    "fast" => (1.75f64, 0.75f64, 0.06f64),
+                    _ => {
+                        return Err(Error::admission(
+                            AdmissionError::Invalid,
+                            format!(
+                                "unsupported sparse_attn preset '{s}'; expected 'off', 'quality', 'balanced', or 'fast'"
+                            ),
+                        ));
+                    }
+                };
+                Some((trimmed, values))
+            }
+        }
+        Some(_) => {
+            return Err(Error::admission(
+                AdmissionError::Invalid,
+                "sparse_attn must be a string ('off', 'quality', 'balanced', or 'fast')",
+            ));
+        }
+    };
+
+    let Some((preset_name, (tau, tau_min, start_pct))) = preset else {
+        return images::resolve_diffusion_core_parameters(contract, object);
+    };
+
+    let supports_sparse = contract.core_parameter("sparse_tau").is_some()
+        && contract.core_parameter("sparse_tau_min").is_some()
+        && contract.core_parameter("sparse_start_percent").is_some();
+    if !supports_sparse {
+        if matches!(preset_name.as_str(), "off" | "dense" | "none") {
+            return images::resolve_diffusion_core_parameters(contract, object);
+        }
+        return Err(Error::admission(
+            AdmissionError::Feature,
+            "sparse_attn is not supported by this model core",
+        ));
+    }
+
+    let mut merged = object.clone();
+    let explicit_cp = object.get("core_parameters").and_then(Value::as_object);
+    for (name, val) in [
+        ("sparse_tau", tau),
+        ("sparse_tau_min", tau_min),
+        ("sparse_start_percent", start_pct),
+    ] {
+        let has_top = object.get(name).is_some_and(|v| !v.is_null());
+        let has_cp = explicit_cp
+            .and_then(|m| m.get(name))
+            .is_some_and(|v| !v.is_null());
+        if !has_top && !has_cp {
+            merged.insert(name.to_owned(), serde_json::json!(val));
+        }
+    }
+    images::resolve_diffusion_core_parameters(contract, &merged)
+}
+
 fn decode_video_object(
     state: &HttpState,
     catalog: &DiffusionCatalog,
@@ -1272,7 +1343,7 @@ fn decode_video_object(
     };
 
     let core_parameters =
-        images::resolve_diffusion_core_parameters(&state.runtime.config().contract, object)?;
+        resolve_video_core_parameters(&state.runtime.config().contract, object)?;
 
     let max_image_encoded_bytes = state
         .images
@@ -1464,7 +1535,8 @@ async fn parse_multipart_video_request(
             )
         })?;
         let val = match name.as_str() {
-            "model" | "prompt" | "negative_prompt" | "size" | "seconds" | "reference_mode" => {
+            "model" | "prompt" | "negative_prompt" | "size" | "seconds" | "reference_mode"
+            | "sparse_attn" => {
                 Value::String(text.to_owned())
             }
             "seed" | "num_inference_steps" => {
@@ -4239,5 +4311,87 @@ mod tests {
             assert!(is_valid_video_id(&id));
             assert!(seen.insert(id));
         }
+    }
+
+    #[test]
+    fn resolve_video_sparse_attn_presets_and_overrides() {
+        use crate::model::contract::{CoreParameter, CoreParameterRange};
+
+        let (_manifest, config) = video_manifest_and_config();
+        let no_sparse = config.contract.clone();
+        let mut contract = config.contract;
+        contract.core_parameters = vec![
+            CoreParameter {
+                name: "sparse_tau".into(),
+                default_value: 0.0,
+                range: Some(CoreParameterRange { min: 0.0, max: 10.0 }),
+            },
+            CoreParameter {
+                name: "sparse_tau_min".into(),
+                default_value: 0.0,
+                range: Some(CoreParameterRange { min: 0.0, max: 10.0 }),
+            },
+            CoreParameter {
+                name: "sparse_start_percent".into(),
+                default_value: 1.0,
+                range: Some(CoreParameterRange { min: 0.0, max: 1.0 }),
+            },
+        ];
+
+        // Omitted -> exact dense default (`off`)
+        let empty = serde_json::json!({}).as_object().unwrap().clone();
+        let def = resolve_video_core_parameters(&contract, &empty).unwrap();
+        assert_eq!(def.get("sparse_tau").copied(), Some(0.0));
+        assert_eq!(def.get("sparse_tau_min").copied(), Some(0.0));
+        assert_eq!(def.get("sparse_start_percent").copied(), Some(1.0));
+
+        // Presets
+        for (preset, exp) in [
+            ("off", (0.0f32, 0.0f32, 1.0f32)),
+            ("quality", (0.90f32, 0.40f32, 0.31f32)),
+            ("balanced", (1.40f32, 0.60f32, 0.12f32)),
+            ("fast", (1.75f32, 0.75f32, 0.06f32)),
+        ] {
+            let obj = serde_json::json!({ "sparse_attn": preset })
+                .as_object()
+                .unwrap()
+                .clone();
+            let got = resolve_video_core_parameters(&contract, &obj).unwrap();
+            assert_eq!(got.get("sparse_tau").copied(), Some(exp.0));
+            assert_eq!(got.get("sparse_tau_min").copied(), Some(exp.1));
+            assert_eq!(got.get("sparse_start_percent").copied(), Some(exp.2));
+        }
+
+        // Preset + explicit per-field override
+        let overridden = serde_json::json!({
+            "sparse_attn": "balanced",
+            "sparse_tau": 1.15
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        let got = resolve_video_core_parameters(&contract, &overridden).unwrap();
+        assert_eq!(got.get("sparse_tau").copied(), Some(1.15f32));
+        assert_eq!(got.get("sparse_tau_min").copied(), Some(0.60f32));
+        assert_eq!(got.get("sparse_start_percent").copied(), Some(0.12f32));
+
+        // Invalid preset -> 400
+        let bad = serde_json::json!({ "sparse_attn": "turbo" })
+            .as_object()
+            .unwrap()
+            .clone();
+        assert!(resolve_video_core_parameters(&contract, &bad).is_err());
+
+        // Unsupported core rejects non-off presets cleanly
+        let req_fast = serde_json::json!({ "sparse_attn": "fast" })
+            .as_object()
+            .unwrap()
+            .clone();
+        assert!(resolve_video_core_parameters(&no_sparse, &req_fast).is_err());
+        let req_off = serde_json::json!({ "sparse_attn": "off" })
+            .as_object()
+            .unwrap()
+            .clone();
+        assert!(resolve_video_core_parameters(&no_sparse, &req_off).is_ok());
     }
 }
