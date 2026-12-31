@@ -1090,14 +1090,26 @@ pub(super) fn admit_one_diffusion(
             .diffusion_catalog()
             .and_then(|cat| {
                 let res = cat.resolution(item.request.resolution_index)?;
-                if ref_vae_tokens <= 8_192 && approx_text_suffix <= 4_096 {
-                    return None;
-                }
                 let is_half_fps = res.fps() == 12_500;
+                let univ_t0p5: u32 = if is_half_fps { 500_012 } else { 500_025 };
                 let univ_t1: u32 = if is_half_fps { 1_000_012 } else { 1_000_025 };
                 let univ_t2: u32 = if is_half_fps { 2_000_012 } else { 2_000_025 };
+                let has_t0p5 = cat.denoise_graphs_for_profile(univ_t0p5).next().is_some();
+                let (tier0_ref_max, tier0_text_max) = if has_t0p5 {
+                    (0usize, 512usize)
+                } else {
+                    (8_192usize, 4_096usize)
+                };
+                if ref_vae_tokens <= tier0_ref_max && approx_text_suffix <= tier0_text_max {
+                    return None;
+                }
                 let v_est = res.patch_tokens as usize;
-                if v_est.saturating_add(ref_vae_tokens) <= 179_456
+                if has_t0p5
+                    && v_est.saturating_add(ref_vae_tokens) <= 60_672
+                    && approx_text_suffix <= 4_096
+                {
+                    Some(univ_t0p5)
+                } else if v_est.saturating_add(ref_vae_tokens) <= 179_456
                     && cat.denoise_graphs_for_profile(univ_t1).next().is_some()
                 {
                     Some(univ_t1)

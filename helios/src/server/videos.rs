@@ -1944,8 +1944,13 @@ pub(super) async fn create(
                 .resolution(image_variant_count + v_idx)
                 .map_or(0usize, |r| r.patch_tokens as usize);
             let is_half_fps = variant.fps == 12_500;
+            let univ_t0p5: u32 = if is_half_fps { 500_012 } else { 500_025 };
             let univ_t1: u32 = if is_half_fps { 1_000_012 } else { 1_000_025 };
             let univ_t2: u32 = if is_half_fps { 2_000_012 } else { 2_000_025 };
+            let has_tier0p5 = catalog_for_prep
+                .denoise_graphs_for_profile(univ_t0p5)
+                .next()
+                .is_some();
             let has_tier1 = catalog_for_prep
                 .denoise_graphs_for_profile(univ_t1)
                 .next()
@@ -1956,6 +1961,7 @@ pub(super) async fn create(
                 .is_some();
             let tier2_v_ref_end = 443_648usize;
             let tier1_v_ref_end = 179_456usize;
+            let tier0p5_v_ref_end = 60_672usize;
             let variant_ref_max = if has_tier2 {
                 MAX_VIDEO_REF_VAE_TOKENS
                     .min(tier2_v_ref_end.saturating_sub(bucket_tokens))
@@ -1964,6 +1970,9 @@ pub(super) async fn create(
                 MAX_VIDEO_REF_VAE_TOKENS
                     .min(tier1_v_ref_end.saturating_sub(bucket_tokens))
                     .max(REF_TIER_BASE)
+            } else if has_tier0p5 {
+                MAX_VIDEO_REF_VAE_TOKENS
+                    .min(tier0p5_v_ref_end.saturating_sub(bucket_tokens))
             } else {
                 REF_TIER_BASE
             };

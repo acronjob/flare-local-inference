@@ -433,7 +433,7 @@ impl DiffusionCatalog {
                 GraphKind::DiffusionDenoise => {
                     let is_universal_profile = matches!(
                         graph.token_capacity,
-                        1_000_012 | 1_000_025 | 2_000_012 | 2_000_025
+                        500_012 | 500_025 | 1_000_012 | 1_000_025 | 2_000_012 | 2_000_025
                     );
                     if !resolutions
                         .iter()
