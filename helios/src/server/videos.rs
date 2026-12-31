@@ -680,6 +680,33 @@ fn parse_optional_fps(value: Option<&Value>) -> Result<Option<f64>> {
     Ok(Some(fps))
 }
 
+fn parse_optional_scale(value: Option<&Value>, field_name: &str) -> Result<f32> {
+    let Some(v) = value else {
+        return Ok(1.0);
+    };
+    if v.is_null() {
+        return Ok(1.0);
+    }
+    let parsed = match v {
+        Value::Number(n) => n.as_f64(),
+        Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
+                return Ok(1.0);
+            }
+            trimmed.parse::<f64>().ok()
+        }
+        _ => None,
+    };
+    let Some(scale) = parsed.filter(|s| s.is_finite() && (0.25..=1.0).contains(s)) else {
+        return Err(Error::admission(
+            AdmissionError::Invalid,
+            format!("{field_name} must be a number between 0.25 and 1.0"),
+        ));
+    };
+    Ok(scale as f32)
+}
+
 /// Snap optional `(width, height)`, `seconds`, and `fps` to the nearest prepared `VideoOutputVariant`.
 pub(super) fn resolve_video_variant(
     capabilities: &CoreCapabilities,
@@ -987,6 +1014,7 @@ fn fit_reference_images_to_budget(
     raw_images: &[RgbImage],
     max_patch_cap: usize,
     max_side: usize,
+    image_scale: f32,
     available_vit_tokens: usize,
     available_vae_tokens: usize,
     max_prompt_tokens: usize,
@@ -994,17 +1022,23 @@ fn fit_reference_images_to_budget(
     if raw_images.is_empty() {
         return Ok(Vec::new());
     }
-    // First clamp every image so its longer side <= `max_side` (preserving aspect ratio).
+    let user_scale = f64::from(image_scale.clamp(0.25, 1.0));
+    // Apply optional user `image_scale` (< 1.0) and clamp every image so its longer side <= `max_side`.
     let clamped: Vec<RgbImage> = raw_images
         .iter()
         .map(|img| {
             let w = img.width();
             let h = img.height();
             let longest = w.max(h);
-            if longest <= max_side {
+            let side_scale = if longest > max_side {
+                max_side as f64 / longest as f64
+            } else {
+                1.0
+            };
+            let scale = (user_scale * side_scale).min(side_scale);
+            if (scale - 1.0).abs() <= 1e-6 {
                 Ok(img.clone())
             } else {
-                let scale = max_side as f64 / longest as f64;
                 let nw = ((w as f64 * scale).floor() as usize).max(32);
                 let nh = ((h as f64 * scale).floor() as usize).max(32);
                 crate::frontend::images::resize_bicubic(img, nw, nh)
@@ -1092,6 +1126,8 @@ struct DecodedVideoRequest {
     requested_size: Option<(u32, u32)>,
     requested_seconds: Option<f64>,
     requested_fps: Option<f64>,
+    video_scale: f32,
+    image_scale: f32,
     total_steps: u32,
     seed: u64,
     core_parameters: CoreParameters,
@@ -1168,6 +1204,8 @@ fn decode_video_object(
 
     let requested_seconds = parse_optional_seconds(object.get("seconds"))?;
     let requested_fps = parse_optional_fps(object.get("fps"))?;
+    let video_scale = parse_optional_scale(object.get("video_scale"), "video_scale")?;
+    let image_scale = parse_optional_scale(object.get("image_scale"), "image_scale")?;
 
     let reference_mode = match object.get("reference_mode") {
         None | Some(Value::Null) => None,
@@ -1286,6 +1324,8 @@ fn decode_video_object(
         requested_size,
         requested_seconds,
         requested_fps,
+        video_scale,
+        image_scale,
         total_steps,
         seed,
         core_parameters,
@@ -1697,6 +1737,8 @@ pub(super) async fn create(
         let req_size = decoded.requested_size;
         let req_secs = decoded.requested_seconds;
         let req_fps = decoded.requested_fps;
+        let req_video_scale = decoded.video_scale;
+        let req_image_scale = decoded.image_scale;
         let raw_first_frame = decoded.first_frame;
         let raw_references = decoded.references;
         let max_video_bytes = state.max_body_bytes;
@@ -1740,12 +1782,17 @@ pub(super) async fn create(
                     framing: crate::frontend::images::video::VideoFramingKind::Contiguous,
                 },
             );
+            let video_area_scale = f64::from(req_video_scale) * f64::from(req_video_scale);
+            let scaled_video_max_pixels =
+                ((base_video_cfg.max_pixels.min(896 * 512) as f64 * video_area_scale).round()
+                    as usize)
+                    .max(16_384);
             let vae_video_cfg = crate::frontend::images::video::VideoConfig {
                 fps: WAN_VIDEO_VAE_FPS,
                 min_frames: 2,
                 max_frames: base_video_cfg.max_frames.max(WAN_VIDEO_VAE_MAX_FRAMES),
                 min_pixels: 16_384,
-                max_pixels: base_video_cfg.max_pixels.min(896 * 512),
+                max_pixels: scaled_video_max_pixels,
                 ..base_video_cfg
             };
             let vit_video_cfg = crate::frontend::images::video::VideoConfig {
@@ -1753,7 +1800,7 @@ pub(super) async fn create(
                 min_frames: 2,
                 max_frames: QWEN_VIDEO_VIT_MAX_FRAMES,
                 min_pixels: 16_384,
-                max_pixels: base_video_cfg.max_pixels.min(896 * 512),
+                max_pixels: scaled_video_max_pixels,
                 ..base_video_cfg
             };
 
@@ -1835,8 +1882,8 @@ pub(super) async fn create(
                 .denoise_graphs_for_profile(univ_t2)
                 .next()
                 .is_some();
-            let tier2_v_ref_end = 459_520usize;
-            let tier1_v_ref_end = 195_328usize;
+            let tier2_v_ref_end = 443_648usize;
+            let tier1_v_ref_end = 179_456usize;
             let variant_ref_max = if has_tier2 {
                 MAX_VIDEO_REF_VAE_TOKENS
                     .min(tier2_v_ref_end.saturating_sub(bucket_tokens))
@@ -1924,8 +1971,9 @@ pub(super) async fn create(
                 (raw_ref_images.len().saturating_mul(1024)).min(variant_ref_max / 4)
             };
             let video_vae_budget = variant_ref_max.saturating_sub(img_vae_reserve);
+            let per_lat_vae_cap = ((2048.0 * video_area_scale).round() as usize).clamp(64, 2048);
             let per_lat_vae_patches = if total_vae_lat_frames > 0 {
-                (video_vae_budget / total_vae_lat_frames).clamp(64, 2048)
+                (video_vae_budget / total_vae_lat_frames).clamp(64, per_lat_vae_cap)
             } else {
                 0
             };
@@ -2142,6 +2190,7 @@ pub(super) async fn create(
                 &raw_ref_images,
                 max_patch_cap,
                 MAX_VIDEO_REF_IMAGE_SIDE,
+                req_image_scale,
                 available_image_vit_tokens,
                 available_image_vae_tokens,
                 max_prompt_tokens,
@@ -2155,6 +2204,7 @@ pub(super) async fn create(
                     &raw_ref_images,
                     max_patch_cap,
                     MAX_VIDEO_REF_IMAGE_SIDE,
+                    req_image_scale,
                     available_image_vit_tokens,
                     available_image_vae_tokens,
                     max_prompt_tokens,
@@ -2286,7 +2336,6 @@ pub(super) async fn create(
         total_steps: decoded.total_steps,
         seed: decoded.seed,
         core_parameters: decoded.core_parameters,
-        partial_images: 0,
     };
 
     let generation = match state.generate_video_diffusion(request_payload) {
@@ -2455,12 +2504,12 @@ async fn drive_video_job(
             Some(DiffusionEvent::CompletedVideo(video)) => {
                 break video;
             }
-            Some(DiffusionEvent::Completed(_) | DiffusionEvent::Preview { .. } | DiffusionEvent::CompletedAudio(_)) => {
+            Some(DiffusionEvent::Completed(_)) => {
                 fail_job_blocking(
                     store,
                     id,
                     "server_error",
-                    "video generation received unexpected non-video output".to_owned(),
+                    "video generation received unexpected image output".to_owned(),
                     deleted,
                 )
                 .await;
@@ -2860,7 +2909,6 @@ mod tests {
             embedding_dim: None,
             score_dim: None,
             speech: None,
-            transcription: None,
             video_outputs: vec![
                 VideoOutputVariant {
                     graph_name: "decode_720p_5s".into(),
@@ -3893,7 +3941,6 @@ mod tests {
                 total_steps: 2,
                 seed: 7,
                 core_parameters: CoreParameters::default(),
-                partial_images: 0,
             }])
             .unwrap();
         let generation = gens.pop().unwrap();
